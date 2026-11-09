@@ -78,6 +78,7 @@ class StudentController extends Controller
             'date_of_birth' => 'required|date',
             'nrc_number' => 'required|string|unique:students,nrc_number',
             'student_id' => 'nullable|string',
+            'archive_ref' => 'nullable|string|max:255',
             'degree' => 'required|string|max:255',
             'specialization' => 'nullable|string|max:255',
             'graduation_year' => 'required|integer|min:1900|max:' . (date('Y') + 10),
@@ -93,7 +94,7 @@ class StudentController extends Controller
         $student = Student::create(array_merge(
             $request->only([
                 'graduate_name', 'father_name', 'gender', 'date_of_birth', 'nrc_number',
-                'student_id', 'degree', 'specialization', 'graduation_year', 'photo_url',
+                'student_id', 'archive_ref', 'degree', 'specialization', 'graduation_year', 'photo_url',
             ]),
             ['university_id' => $universityId],
         ));
@@ -123,6 +124,7 @@ class StudentController extends Controller
             'date_of_birth' => 'sometimes|required|date',
             'nrc_number' => 'sometimes|required|string|unique:students,nrc_number,' . $student->id,
             'student_id' => 'nullable|string',
+            'archive_ref' => 'nullable|string|max:255',
             'degree' => 'sometimes|required|string|max:255',
             'specialization' => 'nullable|string|max:255',
             'graduation_year' => 'sometimes|required|integer|min:1900|max:' . (date('Y') + 10),
@@ -133,7 +135,7 @@ class StudentController extends Controller
         // move a record into (or out of) another university.
         $student->update($request->only([
             'graduate_name', 'father_name', 'gender', 'date_of_birth', 'nrc_number',
-            'student_id', 'degree', 'specialization', 'graduation_year', 'photo_url',
+            'student_id', 'archive_ref', 'degree', 'specialization', 'graduation_year', 'photo_url',
         ]));
 
         return response()->json($student->load('university'));
@@ -225,7 +227,7 @@ class StudentController extends Controller
 
         $fields = [
             'graduate_name', 'father_name', 'gender', 'date_of_birth', 'nrc_number',
-            'student_id', 'degree', 'specialization', 'graduation_year', 'photo_url',
+            'student_id', 'archive_ref', 'degree', 'specialization', 'graduation_year', 'photo_url',
         ];
 
         $inserted = 0;

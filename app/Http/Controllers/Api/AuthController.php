@@ -31,6 +31,18 @@ class AuthController extends Controller
             'message' => 'If an account exists for that email, a reset link is on its way.',
         ];
 
+        // Refuse before sending anything the recipient could not use. Without
+        // this the user gets a cheerful "check your inbox" and an email whose
+        // link points at localhost — the failure is invisible until someone
+        // clicks it.
+        if (!FrontendUrl::isUsable($request)) {
+            return response()->json([
+                'message' => 'Password reset is not configured on this server yet: FRONTEND_URL is '
+                    . 'missing from the backend .env, so the emailed link would point at localhost. '
+                    . 'Please contact the administrator.',
+            ], 500);
+        }
+
         $user = User::where('email', $request->email)->first();
 
         if (!$user) {

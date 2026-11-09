@@ -329,10 +329,16 @@ class VerificationController extends Controller
                     'date_of_birth' => $candidate['date_of_birth'],
                     'nrc_number' => $candidate['nrc_number'],
                     'student_id' => $validated['student_id'] ?: null,
+                    'archive_ref' => $validated['archive_ref'] ?? null,
                     'degree' => $candidate['degree'],
                     'specialization' => null,
                     'graduation_year' => $candidate['graduation_year'],
                 ]);
+            } elseif (!empty($validated['archive_ref'])) {
+                // The record already existed — still stamp it with the ledger
+                // reference the registrar just confirmed it against, so the
+                // provenance shows on the graduate record itself.
+                $student->update(['archive_ref' => $validated['archive_ref']]);
             }
 
             $archiveNote = !empty($validated['archive_ref']) ? " [Archive Ref: {$validated['archive_ref']}]" : '';

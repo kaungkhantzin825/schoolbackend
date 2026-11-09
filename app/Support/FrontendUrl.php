@@ -58,6 +58,19 @@ class FrontendUrl
         return self::base($request) . '/' . ltrim($path, '/');
     }
 
+    /**
+     * False when a link built from this base could not possibly work for the
+     * recipient — i.e. it points at localhost outside local development.
+     *
+     * Callers that email a link should check this and fail loudly rather than
+     * sending a dead link: a reset email that silently cannot be used is worse
+     * than an error, because the user believes the request succeeded.
+     */
+    public static function isUsable(?Request $request = null): bool
+    {
+        return app()->environment('local') || !self::isLocal(self::base($request));
+    }
+
     /** @return string[] */
     private static function allowList(): array
     {

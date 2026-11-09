@@ -19,6 +19,7 @@ class Student extends Model
         'date_of_birth',
         'nrc_number',
         'student_id',
+        'archive_ref',
         'degree',
         'specialization',
         'graduation_year',
