@@ -38,6 +38,32 @@ return [
         explode(',', (string) env('ACVR_FRONTEND_URLS', ''))
     ))),
 
+    // ── Prepaid credits ──
+    //
+    // Prices are in credits and live here, never in the client: a verification
+    // charge is applied server-side from these values only.
+    //
+    // The two checks cost different amounts because they cost ACVR different
+    // amounts: an instant lookup is one indexed query, while an archive review
+    // is a registrar reading paper records for up to five days.
+    'credits' => [
+        'instant_check'  => (int) env('ACVR_PRICE_INSTANT', 1),
+        'archive_review' => (int) env('ACVR_PRICE_ARCHIVE', 5),
+
+        // Shown on the top-up screen and used to price a top-up request.
+        'mmk_per_credit' => (int) env('ACVR_MMK_PER_CREDIT', 1000),
+
+        // Give the credits back when a registrar cannot find the record. The
+        // verifier waited days and received nothing; charging anyway is the
+        // fastest way to lose their trust.
+        'refund_on_reject' => (bool) env('ACVR_REFUND_ON_REJECT', true),
+
+        // Bank details shown to a verifier who wants to top up.
+        'bank_name'           => env('ACVR_BANK_NAME', 'KBZ Bank'),
+        'bank_account_name'   => env('ACVR_BANK_ACCOUNT_NAME', 'ACVR'),
+        'bank_account_number' => env('ACVR_BANK_ACCOUNT_NUMBER', ''),
+    ],
+
     // Resolve a country name for logged IPs (one cached lookup per address per
     // day, 2s timeout). Set to false on a server with no outbound internet —
     // the log then simply shows "Unknown" instead of waiting on DNS.

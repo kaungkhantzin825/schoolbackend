@@ -88,7 +88,7 @@ class RegistrationController extends Controller
 
         return response()->json(
             $query->orderByDesc('created_at')
-                ->paginate(min((int) $request->input('per_page', 50), 200))
+                ->paginate($this->perPage($request, 50, 200))
         );
     }
 

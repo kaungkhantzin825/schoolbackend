@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Models\Student;
 use App\Models\University;
+use App\Support\UploadSafety;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 
@@ -62,7 +63,7 @@ class StudentController extends Controller
             });
         }
 
-        $perPage = min((int) $request->input('per_page', 20), self::MAX_PER_PAGE);
+        $perPage = $this->perPage($request, 20, self::MAX_PER_PAGE);
         $students = $query->orderByDesc('id')->paginate($perPage);
 
         return response()->json($students);
@@ -163,7 +164,7 @@ class StudentController extends Controller
         ]);
 
         $file = $request->file('photo');
-        $name = 'stu_' . uniqid() . '.' . strtolower($file->getClientOriginalExtension());
+        $name = UploadSafety::storedName($file, 'stu', 'photo');
         $directory = public_path('uploads/student-photos');
 
         // On Linux hosting this directory often doesn't exist after a deploy,

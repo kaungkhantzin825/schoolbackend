@@ -9,6 +9,7 @@ use App\Http\Controllers\Api\VerificationController;
 use App\Http\Controllers\Api\UserController;
 use App\Http\Controllers\Api\DegreeController;
 use App\Http\Controllers\Api\RegistrationController;
+use App\Http\Controllers\Api\BillingController;
 use Illuminate\Support\Facades\Route;
 
 /*
@@ -67,6 +68,13 @@ Route::middleware('auth:sanctum')->group(function () {
 
     Route::get('/universities', [UniversityController::class, 'index']);
 
+    // ── Credits & billing (the signed-in account's own) ──
+    Route::get('/billing/summary', [BillingController::class, 'summary']);
+    Route::get('/billing/transactions', [BillingController::class, 'transactions']);
+    Route::get('/billing/top-ups', [BillingController::class, 'myTopUps']);
+    Route::post('/billing/top-ups', [BillingController::class, 'requestTopUp'])->middleware('throttle:topups');
+    Route::post('/billing/upload-slip', [BillingController::class, 'uploadSlip']);
+
     // ── Registrar + Super Admin ──
     Route::middleware('role:super_admin,university_admin')->group(function () {
         Route::post('/verification-logs/{verificationLog}/resolve', [VerificationController::class, 'resolve']);
@@ -94,6 +102,11 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::patch('/registrations/{registrationRequest}', [RegistrationController::class, 'update']);
 
         // Account activity trail — read-only, platform-wide.
+        // Credit top-ups: confirm a bank transfer, or correct a balance.
+        Route::get('/billing/admin/top-ups', [BillingController::class, 'index']);
+        Route::patch('/billing/admin/top-ups/{topUpRequest}', [BillingController::class, 'review']);
+        Route::post('/billing/admin/users/{user}/adjust', [BillingController::class, 'adjust']);
+
         Route::get('/activity-logs', [ActivityLogController::class, 'index']);
         Route::get('/activity-logs/summary', [ActivityLogController::class, 'summary']);
     });

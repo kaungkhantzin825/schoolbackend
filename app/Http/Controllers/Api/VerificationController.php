@@ -4,20 +4,55 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Models\RegistrationRequest;
+use App\Support\CreditLedger;
+use App\Support\UploadSafety;
 use App\Models\Student;
 use App\Models\VerificationLog;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use RuntimeException;
 
 class VerificationController extends Controller
 {
+    /**
+     * "Contains" pattern for LIKE, with the user's own % _ \ escaped.
+     *
+     * Unescaped, a verifier who typed `%` for name, father and degree matched
+     * EVERY graduate of that year and got back a real person's NRC and date of
+     * birth — a way to dump the registry one credit at a time.
+     */
+    private static function contains(?string $value): string
+    {
+        return '%' . addcslashes((string) $value, '\\%_') . '%';
+    }
+
+    /**
+     * The request was valid — the verifier simply cannot afford it. Carries
+     * the shortfall so the client can prompt a top-up instead of guessing.
+     */
+    private function insufficientCredits($actor, int $price)
+    {
+        $balance = CreditLedger::balanceOf($actor);
+
+        return response()->json([
+            'message' => 'Not enough credits for this check. It costs ' . $price
+                . ' credit' . ($price === 1 ? '' : 's') . ', and your balance is ' . $balance . '.',
+            'error' => 'INSUFFICIENT_CREDITS',
+            'required_credits' => $price,
+            'credit_balance' => $balance,
+        ], 402);
+    }
+
     public function verify(Request $request)
     {
         $request->validate([
             'university_id' => 'required|exists:universities,id',
-            'graduate_name' => 'required|string',
-            'father_name' => 'required|string',
-            'degree' => 'required|string',
-            'graduation_year' => 'required|integer',
+            // Bounded to the columns they are stored in: longer values (or a
+            // year outside MySQL's YEAR range) used to surface as a 500.
+            'graduate_name' => 'required|string|max:255',
+            'father_name' => 'required|string|max:255',
+            'degree' => 'required|string|max:255',
+            'graduation_year' => 'required|integer|min:1901|max:' . (date('Y') + 1),
             'notes' => 'nullable|string|max:1000',
         ]);
 
@@ -31,9 +66,9 @@ class VerificationController extends Controller
 
         // Search for student
         $student = Student::where('university_id', $request->university_id)
-            ->where('graduate_name', 'like', '%' . $request->graduate_name . '%')
-            ->where('father_name', 'like', '%' . $request->father_name . '%')
-            ->where('degree', 'like', '%' . $request->degree . '%')
+            ->where('graduate_name', 'like', self::contains($request->graduate_name))
+            ->where('father_name', 'like', self::contains($request->father_name))
+            ->where('degree', 'like', self::contains($request->degree))
             ->where('graduation_year', $request->graduation_year)
             ->first();
 
@@ -54,26 +89,61 @@ class VerificationController extends Controller
             $slaDueAt = $isRecentYear ? null : now()->addDays(5);
         }
 
-        // Log the verification attempt
-        $log = VerificationLog::create([
-            'university_id' => $request->university_id,
-            'student_id' => $student?->id,
-            'verifier_name' => $actor->name,
-            'verifier_email' => $actor->email,
-            'organization_type' => $organisation?->organization_type ?? '—',
-            'organization_name' => $organisation?->organization_name ?? $actor->name,
-            'searched_name' => $request->graduate_name,
-            'searched_father_name' => $request->father_name,
-            'searched_degree' => $request->degree,
-            'searched_year' => $request->graduation_year,
-            'result' => $result,
-            'status' => $status,
-            'sla_due_at' => $slaDueAt,
-            'notes' => $request->notes,
-        ]);
+        // Price depends on which route the request actually took: a pending
+        // result means a registrar has to read paper records, which costs far
+        // more than the indexed lookup an instant answer came from.
+        $priceKind = $status === 'pending' ? 'archive_review' : 'instant_check';
+        $price = CreditLedger::priceOf($priceKind);
 
-        if ($status === 'pending') {
-            $log->update(['request_ref' => 'VR-' . str_pad((string) $log->id, 4, '0', STR_PAD_LEFT)]);
+        // Cheap early refusal for the common case. NOT the real guard — under
+        // concurrent requests this reads a balance another request may have
+        // just spent. The locked charge below is what actually decides.
+        if (CreditLedger::isBillable($actor) && CreditLedger::balanceOf($actor) < $price) {
+            return $this->insufficientCredits($actor, $price);
+        }
+
+        // The log and its charge commit together or not at all. Created
+        // separately, a charge refused by a concurrent spend left an unbilled
+        // log behind (an archive request would reach the registrar for free)
+        // and surfaced to the verifier as a 500.
+        try {
+            $log = DB::transaction(function () use ($request, $student, $actor, $organisation, $result, $status, $slaDueAt, $price) {
+                $log = VerificationLog::create([
+                    'university_id' => $request->university_id,
+                    'student_id' => $student?->id,
+                    'verifier_name' => $actor->name,
+                    'verifier_email' => $actor->email,
+                    'organization_type' => $organisation?->organization_type ?? '—',
+                    'organization_name' => $organisation?->organization_name ?? $actor->name,
+                    'searched_name' => $request->graduate_name,
+                    'searched_father_name' => $request->father_name,
+                    'searched_degree' => $request->degree,
+                    'searched_year' => $request->graduation_year,
+                    'result' => $result,
+                    'status' => $status,
+                    'sla_due_at' => $slaDueAt,
+                    'notes' => $request->notes,
+                ]);
+
+                if ($status === 'pending') {
+                    $log->update(['request_ref' => 'VR-' . str_pad((string) $log->id, 4, '0', STR_PAD_LEFT)]);
+                }
+
+                CreditLedger::charge(
+                    $actor,
+                    $price,
+                    $status === 'pending' ? 'Archive review request' : 'Instant credential check',
+                    $log
+                );
+
+                return $log;
+            });
+        } catch (RuntimeException $e) {
+            if ($e->getMessage() === CreditLedger::INSUFFICIENT) {
+                return $this->insufficientCredits($actor->fresh(), $price);
+            }
+
+            throw $e;
         }
 
         return response()->json([
@@ -85,6 +155,8 @@ class VerificationController extends Controller
             'log_id' => $log->id,
             'request_ref' => $log->request_ref,
             'sla_due_at' => $log->sla_due_at,
+            'credits_charged' => CreditLedger::isBillable($actor) ? $price : 0,
+            'credit_balance' => CreditLedger::balanceOf($actor->fresh()),
         ]);
     }
 
@@ -105,6 +177,15 @@ class VerificationController extends Controller
         ]);
 
         $actor = $request->user();
+
+        // Checked before the file is written, so a verifier who cannot afford
+        // the review does not leave an orphaned upload on disk.
+        $uploadPrice = CreditLedger::priceOf('archive_review');
+
+        if (CreditLedger::isBillable($actor) && CreditLedger::balanceOf($actor) < $uploadPrice) {
+            return $this->insufficientCredits($actor, $uploadPrice);
+        }
+
         $organisation = RegistrationRequest::where('email', $actor->email)
             ->latest('id')
             ->first();
@@ -126,10 +207,9 @@ class VerificationController extends Controller
             ], 500);
         }
 
-        // Extension is taken from the validated MIME type, not from whatever
-        // the client called the file — the client-supplied name is untrusted.
-        $extension = strtolower($file->extension() ?: $file->getClientOriginalExtension());
-        $name = 'vreq_' . uniqid() . '.' . $extension;
+        // Extension from the file's content (never the client's filename) and
+        // an unguessable name — certificate scans are personal data.
+        $name = UploadSafety::storedName($file, 'vreq', 'document');
 
         try {
             $file->move($directory, $name);
@@ -151,26 +231,46 @@ class VerificationController extends Controller
             $label = 'Attached document';
         }
 
-        $log = VerificationLog::create([
-            'university_id' => $request->university_id,
-            'student_id' => null,
-            'verifier_name' => $actor->name,
-            'verifier_email' => $actor->email,
-            'organization_type' => $organisation?->organization_type ?? '—',
-            'organization_name' => $organisation?->organization_name ?? $actor->name,
-            'searched_name' => mb_substr($label, 0, 255),
-            'searched_father_name' => null,
-            'searched_degree' => null,
-            'searched_year' => null,
-            'result' => 'not_found',
-            'status' => 'pending',
-            'sla_due_at' => now()->addDays(5),
-            'notes' => $request->notes,
-            'document_url' => '/uploads/verification-documents/' . $name,
-            'document_name' => mb_substr($originalName, 0, 255),
-        ]);
+        // Same all-or-nothing rule as verify(): the log and its charge commit
+        // together, so a concurrent spend can never leave a free request.
+        try {
+            $log = DB::transaction(function () use ($request, $actor, $organisation, $label, $name, $originalName, $uploadPrice) {
+                $log = VerificationLog::create([
+                    'university_id' => $request->university_id,
+                    'student_id' => null,
+                    'verifier_name' => $actor->name,
+                    'verifier_email' => $actor->email,
+                    'organization_type' => $organisation?->organization_type ?? '—',
+                    'organization_name' => $organisation?->organization_name ?? $actor->name,
+                    'searched_name' => mb_substr($label, 0, 255),
+                    'searched_father_name' => null,
+                    'searched_degree' => null,
+                    'searched_year' => null,
+                    'result' => 'not_found',
+                    'status' => 'pending',
+                    'sla_due_at' => now()->addDays(5),
+                    'notes' => $request->notes,
+                    'document_url' => '/uploads/verification-documents/' . $name,
+                    'document_name' => mb_substr($originalName, 0, 255),
+                ]);
 
-        $log->update(['request_ref' => 'VR-' . str_pad((string) $log->id, 4, '0', STR_PAD_LEFT)]);
+                $log->update(['request_ref' => 'VR-' . str_pad((string) $log->id, 4, '0', STR_PAD_LEFT)]);
+
+                CreditLedger::charge($actor, $uploadPrice, 'Archive review request (document upload)', $log);
+
+                return $log;
+            });
+        } catch (RuntimeException $e) {
+            // The scan was already written to disk; with the request rolled
+            // back nothing references it, so remove it rather than leak it.
+            @unlink($directory . DIRECTORY_SEPARATOR . $name);
+
+            if ($e->getMessage() === CreditLedger::INSUFFICIENT) {
+                return $this->insufficientCredits($actor->fresh(), $uploadPrice);
+            }
+
+            throw $e;
+        }
 
         return response()->json([
             'verified' => false,
@@ -179,6 +279,8 @@ class VerificationController extends Controller
             'pending' => true,
             'student' => null,
             'log_id' => $log->id,
+            'credits_charged' => CreditLedger::isBillable($actor) ? $uploadPrice : 0,
+            'credit_balance' => CreditLedger::balanceOf($actor->fresh()),
             'request_ref' => $log->request_ref,
             'sla_due_at' => $log->sla_due_at,
             'document_name' => $log->document_name,
@@ -204,9 +306,9 @@ class VerificationController extends Controller
 
         if ($verificationLog->status === 'pending') {
             $student = Student::where('university_id', $verificationLog->university_id)
-                ->where('graduate_name', 'like', '%' . $verificationLog->searched_name . '%')
-                ->where('father_name', 'like', '%' . $verificationLog->searched_father_name . '%')
-                ->where('degree', 'like', '%' . $verificationLog->searched_degree . '%')
+                ->where('graduate_name', 'like', self::contains($verificationLog->searched_name))
+                ->where('father_name', 'like', self::contains($verificationLog->searched_father_name))
+                ->where('degree', 'like', self::contains($verificationLog->searched_degree))
                 ->where('graduation_year', $verificationLog->searched_year)
                 ->first();
 
@@ -255,14 +357,35 @@ class VerificationController extends Controller
             return response()->json(['message' => 'Unauthorized action for this university.'], 403);
         }
 
+        // Only a PENDING request can be decided, and only once. Without this a
+        // registrar could "reject" an instant check the verifier had already
+        // received as VERIFIED — flipping the record and refunding the charge —
+        // and two simultaneous rejects could each issue the refund. The row is
+        // locked so the status check and the decision happen as one step.
+        return DB::transaction(function () use ($verificationLog, $validated) {
+            $locked = VerificationLog::whereKey($verificationLog->getKey())->lockForUpdate()->first();
+
+            if (!$locked || $locked->status !== 'pending') {
+                return response()->json([
+                    'message' => 'This request has already been resolved. Refresh the queue to see its current status.',
+                ], 422);
+            }
+
+            return $this->applyResolution($locked, $validated);
+        });
+    }
+
+    /** The registrar's decision on a locked, still-pending request. */
+    private function applyResolution(VerificationLog $verificationLog, array $validated)
+    {
         if ($validated['action'] === 'approve') {
             // Match on every field the verifier searched on — matching by name
             // alone would attach the request to the wrong graduate whenever two
             // people share a name.
             $student = Student::where('university_id', $verificationLog->university_id)
-                ->where('graduate_name', 'like', '%' . $verificationLog->searched_name . '%')
-                ->where('father_name', 'like', '%' . $verificationLog->searched_father_name . '%')
-                ->where('degree', 'like', '%' . $verificationLog->searched_degree . '%')
+                ->where('graduate_name', 'like', self::contains($verificationLog->searched_name))
+                ->where('father_name', 'like', self::contains($verificationLog->searched_father_name))
+                ->where('degree', 'like', self::contains($verificationLog->searched_degree))
                 ->where('graduation_year', $verificationLog->searched_year)
                 ->first();
 
@@ -328,7 +451,9 @@ class VerificationController extends Controller
                     'gender' => $candidate['gender'],
                     'date_of_birth' => $candidate['date_of_birth'],
                     'nrc_number' => $candidate['nrc_number'],
-                    'student_id' => $validated['student_id'] ?: null,
+                    // Optional on the form; read with a default — a request
+                    // that left the key out entirely used to 500 here.
+                    'student_id' => ($validated['student_id'] ?? null) ?: null,
                     'archive_ref' => $validated['archive_ref'] ?? null,
                     'degree' => $candidate['degree'],
                     'specialization' => null,
@@ -362,12 +487,23 @@ class VerificationController extends Controller
                 'sla_due_at' => null,
                 'resolution_notes' => $finalNotes,
             ]);
+
+            // The verifier waited days and received no result, so the charge
+            // goes back. Idempotent — reviewing twice does not refund twice.
+            if (config('acvr.credits.refund_on_reject', true)) {
+                $refunded = CreditLedger::refundForLog(
+                    $verificationLog,
+                    'Refund — registrar could not locate the record (' . ($verificationLog->request_ref ?: '#' . $verificationLog->id) . ')'
+                );
+            }
         }
 
         return response()->json([
             'message' => $validated['action'] === 'approve'
                 ? 'Verification request approved successfully. Record is now verified.'
-                : 'Verification request rejected.',
+                : 'Verification request rejected.'
+                    . (!empty($refunded) ? ' The verifier\'s credits have been refunded.' : ''),
+            'refunded_credits' => !empty($refunded) ? abs($refunded->amount) : 0,
             'log' => $verificationLog->fresh()->load(['university', 'student']),
         ]);
     }

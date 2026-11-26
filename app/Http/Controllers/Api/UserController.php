@@ -32,7 +32,7 @@ class UserController extends Controller
         // Verifier accounts are self-service and unbounded in number, so this
         // list must never be fetched whole.
         $users = $query->orderByDesc('id')
-            ->paginate(min((int) $request->input('per_page', 50), 200));
+            ->paginate($this->perPage($request, 50, 200));
 
         return response()->json($users);
     }

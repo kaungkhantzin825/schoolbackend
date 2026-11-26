@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Models\University;
+use App\Support\UploadSafety;
 use Illuminate\Http\Request;
 
 class UniversityController extends Controller
@@ -59,7 +60,7 @@ class UniversityController extends Controller
         ]);
 
         $file = $request->file('logo');
-        $name = 'uni_' . uniqid() . '.' . strtolower($file->getClientOriginalExtension());
+        $name = UploadSafety::storedName($file, 'uni', 'logo');
         $directory = public_path('uploads/university-logos');
 
         if (!is_dir($directory) && !@mkdir($directory, 0775, true) && !is_dir($directory)) {

@@ -50,7 +50,7 @@ class ActivityLogController extends Controller
         }
 
         $logs = $query->orderByDesc('id')
-            ->paginate(min((int) $request->input('per_page', 50), 200));
+            ->paginate($this->perPage($request, 50, 200));
 
         // Append the human label so the frontend never has to map codes.
         $logs->getCollection()->each->append('action_label');

@@ -1,0 +1,29 @@
+# Everything in /uploads is user-supplied DATA: photos, logos, certificate
+# scans, payment slips. Never let Apache treat any of it as code or a page.
+#
+# Uses only directives Laravel's own public/.htaccess already needs
+# (Options + mod_rewrite + FileInfo), so it works on any server where the API
+# works. Avoids `Require` / `php_flag`, which need extra AllowOverride rights
+# and would turn every upload into a 500 on a stricter server.
+
+# 1. No directory listings — names are random, so do not hand out an index.
+Options -Indexes
+
+# 2. Refuse anything that could run as code or render as a page.
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+    RewriteRule \.(php\d?|phtml|phar|pht|cgi|pl|py|sh|html?|xhtml|shtml|svgz|js|mjs)$ - [F,NC]
+</IfModule>
+RemoveHandler .php .phtml .phar .pht .php3 .php4 .php5 .php7 .php8 .cgi .pl .py
+
+<IfModule mod_headers.c>
+    # 3. Serve files as their extension says; never guess "this looks like HTML".
+    Header set X-Content-Type-Options "nosniff"
+
+    # 4. An SVG opened directly is a document that can run script on this
+    #    domain. Uploads are checked for that, and this blocks it regardless.
+    #    (SVG only — a sandbox CSP stops Chrome from rendering PDFs.)
+    <FilesMatch "\.(?i:svg)$">
+        Header set Content-Security-Policy "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox"
+    </FilesMatch>
+</IfModule>
