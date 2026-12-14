@@ -82,6 +82,17 @@ class RouteServiceProvider extends ServiceProvider
             return Limit::perHour(10)->by('topup-user:' . optional($request->user())->id);
         });
 
+        // Each online payment opens a gateway invoice.
+        RateLimiter::for('payments', function (Request $request) {
+            return Limit::perHour(40)->by('pay-user:' . optional($request->user())->id);
+        });
+
+        // Gateway server-to-server results. Generous: a refusal here means a
+        // paid invoice waits for the sweeper.
+        RateLimiter::for('gateway-callback', function (Request $request) {
+            return Limit::perMinute(120)->by('gw-ip:' . $request->ip());
+        });
+
         RateLimiter::for('search', function (Request $request) {
             return Limit::perMinute(180)->by('search-ip:' . $request->ip());
         });

@@ -46,7 +46,9 @@ return [
     |
     */
 
-    'expiration' => null,
+    // Backstop for tokens issued before per-token expiry existed (their
+    // expires_at is NULL): the same hard cap as new ones, from created_at.
+    'expiration' => ((int) env('ACVR_SESSION_LIFETIME_HOURS', 12)) * 60 ?: null,
 
     /*
     |--------------------------------------------------------------------------

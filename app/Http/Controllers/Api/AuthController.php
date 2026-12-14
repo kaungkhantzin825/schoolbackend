@@ -7,6 +7,7 @@ use App\Mail\ResetPasswordMail;
 use App\Models\User;
 use App\Support\ActivityLogger;
 use App\Support\FrontendUrl;
+use App\Support\SessionTokens;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Mail;
@@ -169,7 +170,7 @@ class AuthController extends Controller
             ]);
         }
 
-        $token = $user->createToken('auth_token')->plainTextToken;
+        $issued = SessionTokens::issue($user, 'auth_token');
 
         ActivityLogger::record(ActivityLogger::LOGIN, $user, $request, [
             'description' => 'Signed in successfully',
@@ -177,8 +178,19 @@ class AuthController extends Controller
 
         return response()->json([
             'user' => $user->load('university'),
-            'token' => $token,
+            'token' => $issued['token'],
+            'session' => $issued['session'],
         ]);
+    }
+
+    /**
+     * The current session's limits. Also the client's keep-alive: being an
+     * authenticated request, it refreshes the token's last_used_at, so someone
+     * actively reading a page (no other API calls) is not timed out.
+     */
+    public function session(Request $request)
+    {
+        return response()->json(SessionTokens::describe($request->user()->currentAccessToken()));
     }
 
     public function logout(Request $request)

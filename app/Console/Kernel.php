@@ -12,7 +12,13 @@ class Kernel extends ConsoleKernel
      */
     protected function schedule(Schedule $schedule): void
     {
-        // $schedule->command('inspire')->hourly();
+        // Expired sign-in tokens are already refused; this only removes the
+        // rows. Needs the usual Laravel cron entry on the server
+        // (`* * * * * php artisan schedule:run`) — harmless without it.
+        $schedule->command('sanctum:prune-expired --hours=24')->daily();
+
+        // Online payments whose gateway callback never arrived.
+        $schedule->command('billing:sync-payments')->everyTenMinutes()->withoutOverlapping();
     }
 
     /**

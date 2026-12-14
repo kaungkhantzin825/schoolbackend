@@ -45,6 +45,7 @@ cleanup() {
     App\Models\VerificationLog::where('verifier_email','like','regtest%@example.com')->delete();
     App\Models\RegistrationRequest::where('email','like','regtest%@example.com')->delete();
     App\Models\UserActivityLog::where('user_email','like','regtest%@example.com')->delete();
+    Laravel\Sanctum\PersonalAccessToken::where('tokenable_type',App\Models\User::class)->whereIn('tokenable_id',\$ids)->delete();
     App\Models\User::whereIn('id',\$ids)->delete();
     echo 'ok';" >/dev/null
 }
@@ -258,6 +259,114 @@ for i in 1 2 3 4 5; do code -X POST "$API/login" $H -H 'Content-Type: applicatio
 check "6th guess on one account is throttled" 429 "$(code -X POST "$API/login" $H -H 'Content-Type: application/json' -d '{"email":"regtest-brute@example.com","password":"guess6"}')"
 check "/me never returns the password hash"   clean "$(body "$API/me" -H "Authorization: Bearer $VTOK" $H | grep -qiE '"password"|remember_token|\$2y\$' && echo LEAK || echo clean)"
 check "user list never returns hashes"        clean "$(body "$API/users" -H "Authorization: Bearer $STOK" $H | grep -qiE '"password"|remember_token|\$2y\$' && echo LEAK || echo clean)"
+
+# ══════════════════════════════════════════════════════════════════════
+echo "=== N. Session expiry ==="
+# Tokens are issued directly (not via /login) so this section does not trip
+# the 5-per-minute login limit on the test account.
+issue()  { tinker "echo App\Support\SessionTokens::issue(App\Models\User::find($VID),'regtest')['token'];"; }
+settok() { tinker "Laravel\Sanctum\PersonalAccessToken::whereKey(${1%%|*})->update([$2]); echo 'ok';" >/dev/null; }
+me()     { code "$API/me" -H "Authorization: Bearer $1" $H; }
+
+LOGIN_RES=$(body -X POST "$API/login" $H -H 'Content-Type: application/json' -d '{"email":"superadmin@system.com","password":"password123"}')
+check "login reports the idle limit"          30 "$(echo "$LOGIN_RES" | json idle_minutes)"
+check "login reports when the session ends"   yes "$(echo "$LOGIN_RES" | grep -q '"expires_at":"20' && echo yes || echo no)"
+check "GET /session answers while signed in"  200 "$(code "$API/session" -H "Authorization: Bearer $VTOK" $H)"
+check "GET /session needs a session"          401 "$(code "$API/session" $H)"
+
+T=$(issue); settok "$T" "'last_used_at'=>now()->subMinutes(29)"
+check "29 minutes idle: still signed in"      200 "$(me "$T")"
+T=$(issue); settok "$T" "'last_used_at'=>now()->subMinutes(31)"
+check "31 minutes idle: signed out"           401 "$(me "$T")"
+T=$(issue); settok "$T" "'expires_at'=>now()->subMinute()"
+check "past its hard limit: signed out"       401 "$(me "$T")"
+T=$(issue); settok "$T" "'expires_at'=>null,'created_at'=>now()->subHours(13),'last_used_at'=>now()"
+check "pre-upgrade token older than 12h: out" 401 "$(me "$T")"
+T=$(issue); settok "$T" "'last_used_at'=>now()->subMinutes(20)"
+me "$T" >/dev/null
+check "each request restarts the idle clock"  yes \
+  "$(tinker "echo Laravel\Sanctum\PersonalAccessToken::find(${T%%|*})->last_used_at->gt(now()->subMinute())?'yes':'no';")"
+
+# ══════════════════════════════════════════════════════════════════════
+echo "=== O. Online payment (Octoverse) ==="
+# Invoices are created directly so the callback checks do not depend on the
+# gateway being reachable; one live call checks /billing/pay itself.
+mkinv() { # mkinv <invoice> <credits> -> top-up id
+  tinker "echo App\Models\TopUpRequest::create(['user_id'=>$VID,'credits'=>$2,'amount_mmk'=>$2*(int)config('acvr.credits.mmk_per_credit'),'method'=>'octoverse','invoice_no'=>'$1','status'=>'pending'])->id;"
+}
+enc() { # enc <php array literal> -> encrypted data
+  tinker "echo App\Support\Octoverse::encrypt($1);"
+}
+cb() { # cb <encrypted data> -> http code
+  code -X POST "$API/billing/octoverse/callback" $H -H 'Content-Type: application/json' -d "{\"respCode\":\"0000\",\"respMsg\":\"Success\",\"data\":\"$1\"}"
+}
+bal()    { tinker "echo App\Models\User::find($VID)->credit_balance;"; }
+status() { tinker "echo App\Models\TopUpRequest::where('invoice_no','$1')->value('status');"; }
+MID=$(tinker "echo config('acvr.octoverse.merchant_id');")
+RATE=$(tinker "echo config('acvr.credits.mmk_per_credit');")
+okres() { # okres <invoice> <amount> [status] [respCode] [merchant]
+  echo "['merchantID'=>'${5:-$MID}','invoiceNo'=>'$1','reqAmount'=>'$2.00','txnAmount'=>'$2.00','status'=>'${3:-SUCCESS}','respCode'=>'${4:-0000}','respMsg'=>'Success','currencyCode'=>'MMK','paymentCode'=>'KBZ_PIN','tranrefNo'=>'T$RANDOM']"
+}
+
+R=$(body -X POST "$API/billing/pay" -H "Authorization: Bearer $VTOK" $H -H 'Content-Type: application/json' -d '{"credits":1}')
+if echo "$R" | grep -q 'not reachable'; then echo "  SKIP  live gateway unreachable";
+else check "start payment returns the gateway page" yes "$(echo "$R" | grep -q '"payment_url":"https:' && echo yes || echo no)"; fi
+check "online amount above the wallet cap refused" 422 \
+  "$(code -X POST "$API/billing/pay" -H "Authorization: Bearer $VTOK" $H -H 'Content-Type: application/json' -d '{"credits":999999}')"
+check "start payment needs sign-in" 401 "$(code -X POST "$API/billing/pay" $H -H 'Content-Type: application/json' -d '{"credits":1}')"
+
+INV1="RGT$RANDOM$RANDOM"; ID1=$(mkinv "$INV1" 7)
+B0=$(bal)
+check "callback with junk data refused"        400 "$(cb 'bm90LW91cnM=')"
+check "callback with no data refused"          400 "$(code -X POST "$API/billing/octoverse/callback" $H)"
+check "junk callback credited nothing"         "$B0" "$(bal)"
+
+D=$(enc "$(okres "$INV1" $((7*RATE)) SUCCESS 0000 OTHER0000000001)")
+cb "$D" >/dev/null
+check "result for another merchant ignored"    pending "$(status "$INV1")"
+
+D=$(enc "$(okres "$INV1" $((7*RATE - 1)))")
+cb "$D" >/dev/null
+check "underpaid amount not credited"          pending "$(status "$INV1")"
+check "underpaid: balance unchanged"           "$B0" "$(bal)"
+
+D=$(enc "$(okres "$INV1" $((7*RATE)))")
+check "valid callback answered 200"            200 "$(cb "$D")"
+check "valid callback approves the invoice"    approved "$(status "$INV1")"
+check "valid callback adds the credits"        $((B0+7)) "$(bal)"
+cb "$D" >/dev/null; cb "$D" >/dev/null
+check "replayed callback does not re-credit"   $((B0+7)) "$(bal)"
+
+INV2="RGT$RANDOM$RANDOM"; mkinv "$INV2" 3 >/dev/null
+D=$(enc "$(okres "$INV2" $((3*RATE)))")
+for i in 1 2 3 4 5 6 7 8; do cb "$D" >/dev/null & done; wait
+check "8 simultaneous callbacks credit once"   $((B0+10)) "$(bal)"
+
+INV3="RGT$RANDOM$RANDOM"; ID3=$(mkinv "$INV3" 4)
+D=$(enc "$(okres "$INV3" $((4*RATE)) FAIL 0027)")
+cb "$D" >/dev/null
+check "cancelled payment marked rejected"      rejected "$(status "$INV3")"
+check "cancelled payment credits nothing"      $((B0+10)) "$(bal)"
+
+INV4="RGT$RANDOM$RANDOM"; mkinv "$INV4" 2 >/dev/null
+tinker "App\Models\TopUpRequest::where('invoice_no','$INV4')->update(['status'=>'rejected','gateway_status'=>'EXPIRED_LOCAL']); echo 'ok';" >/dev/null
+cb "$(enc "$(okres "$INV4" $((2*RATE)))")" >/dev/null
+check "late payment after local expiry credited" $((B0+12)) "$(bal)"
+
+check "own invoice status readable"            200 "$(code "$API/billing/pay/$INV1" -H "Authorization: Bearer $VTOK" $H)"
+check "another user's invoice is hidden"       404 "$(code "$API/billing/pay/$INV1" -H "Authorization: Bearer $STOK" $H)"
+check "admin cannot hand-approve online row"   422 \
+  "$(code -X PATCH "$API/billing/admin/top-ups/$ID3" -H "Authorization: Bearer $STOK" $H -H 'Content-Type: application/json' -d '{"status":"approved"}')"
+check "verifier cannot use admin recheck"      403 "$(code -X POST "$API/billing/admin/top-ups/$ID1/recheck" -H "Authorization: Bearer $VTOK" $H)"
+
+INV5="RGT$RANDOM$RANDOM"; mkinv "$INV5" 1 >/dev/null
+check "open online invoice does not block bank top-up" 201 \
+  "$(code -X POST "$API/billing/top-ups" -H "Authorization: Bearer $VTOK" $H -H 'Content-Type: application/json' -d '{"credits":1}')"
+check "pay with an expired session asks to restart" 410 \
+  "$(code -X POST "$API/billing/pay/$INV5" -H "Authorization: Bearer $VTOK" $H -H 'Content-Type: application/json' -d '{"payment_code":"KBZ_PIN","phone":"09123456789"}')"
+check "bad wallet phone refused"               422 \
+  "$(code -X POST "$API/billing/pay/$INV5" -H "Authorization: Bearer $VTOK" $H -H 'Content-Type: application/json' -d '{"payment_code":"KBZ_PIN","phone":"12345"}')"
+check "summary offers online payment"          true "$(body "$API/billing/summary" -H "Authorization: Bearer $VTOK" $H | json online_payment)"
 
 for u in $UPLOADED; do [ -n "$u" ] && rm -f "public$u"; done
 tinker "App\Models\VerificationLog::where('verifier_email','like','regtest%@example.com')->update(['student_id'=>null]); App\Models\Student::where('nrc_number','like','%REGTEST%')->delete(); echo 'ok';" >/dev/null

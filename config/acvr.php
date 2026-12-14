@@ -64,9 +64,38 @@ return [
         'bank_account_number' => env('ACVR_BANK_ACCOUNT_NUMBER', ''),
     ],
 
+    // ── Online payment: Octoverse gateway (KBZ Pay / CB Pay / A+ PIN, QR, web) ──
+    //
+    // The three keys come from the merchant key file Octoverse issues. They
+    // live in .env only — never in code, the frontend bundle or git.
+    // UAT:        https://test.octoverse.com.mm/api/payment
+    // Production: https://octoverse.com.mm/api/payment
+    'octoverse' => [
+        'base_url'    => rtrim((string) env('OCTOVERSE_BASE_URL', 'https://test.octoverse.com.mm/api/payment'), '/'),
+        'merchant_id' => env('OCTOVERSE_MERCHANT_ID', ''),
+        'secret_key'  => env('OCTOVERSE_SECRET_KEY', ''),
+        'data_key'    => env('OCTOVERSE_DATA_KEY', ''),
+        'currency'    => 'MMK',
+        // Where the gateway posts the result. Must be reachable from the
+        // internet; defaults to APP_URL + /api/billing/octoverse/callback.
+        'callback_url' => env('OCTOVERSE_CALLBACK_URL'),
+        'timeout'     => (int) env('OCTOVERSE_TIMEOUT', 25),
+        // Largest single online payment (most wallets cap at 5,000,000 MMK).
+        'max_amount'  => (int) env('OCTOVERSE_MAX_AMOUNT', 5000000),
+    ],
+
     // Resolve a country name for logged IPs (one cached lookup per address per
     // day, 2s timeout). Set to false on a server with no outbound internet —
     // the log then simply shows "Unknown" instead of waiting on DNS.
     'geo_lookup' => (bool) env('ACVR_GEO_LOOKUP', true),
+
+    // Sign-in sessions (API tokens). Both limits are enforced by the server —
+    // the browser's countdown is only a courtesy warning.
+    //  - idle_minutes: no request for this long → signed out. 0 disables.
+    //  - lifetime_hours: hard cap from sign-in, however active the user is.
+    'session' => [
+        'idle_minutes' => (int) env('ACVR_SESSION_IDLE_MINUTES', 30),
+        'lifetime_hours' => (int) env('ACVR_SESSION_LIFETIME_HOURS', 12),
+    ],
 
 ];

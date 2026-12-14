@@ -14,13 +14,21 @@ class TopUpRequest extends Model
     protected $fillable = [
         'user_id', 'credits', 'amount_mmk', 'method', 'reference', 'slip_url',
         'status', 'review_notes', 'reviewed_by', 'reviewed_at',
+        'invoice_no', 'payment_code', 'gateway_ref', 'bank_ref', 'gateway_status',
+        'gateway_message', 'paid_at',
     ];
 
     protected $casts = [
         'credits' => 'integer',
         'amount_mmk' => 'integer',
         'reviewed_at' => 'datetime',
+        'paid_at' => 'datetime',
     ];
+
+    public function isGateway(): bool
+    {
+        return $this->method === 'octoverse';
+    }
 
     public function user(): BelongsTo
     {

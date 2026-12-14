@@ -10,6 +10,7 @@ use App\Http\Controllers\Api\UserController;
 use App\Http\Controllers\Api\DegreeController;
 use App\Http\Controllers\Api\RegistrationController;
 use App\Http\Controllers\Api\BillingController;
+use App\Http\Controllers\Api\PaymentController;
 use Illuminate\Support\Facades\Route;
 
 /*
@@ -46,10 +47,15 @@ Route::post('/registrations', [RegistrationController::class, 'store'])->middlew
 // is an open relay into someone's inbox if it is not.
 Route::post('/contact', [ContactController::class, 'store'])->middleware('throttle:contact');
 
+// Octoverse payment result (server to server). Public by necessity; the body
+// is trusted only if it decrypts with our Data Key — see PaymentController.
+Route::post('/billing/octoverse/callback', [PaymentController::class, 'callback'])->middleware('throttle:gateway-callback');
+
 // ── Authenticated ──
 Route::middleware('auth:sanctum')->group(function () {
     Route::post('/logout', [AuthController::class, 'logout']);
     Route::get('/me', [AuthController::class, 'me']);
+    Route::get('/session', [AuthController::class, 'session']);
     Route::post('/change-password', [AuthController::class, 'changePassword']);
 
     // Verification requires an account so every enquiry is attributable to a
@@ -74,6 +80,11 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/billing/top-ups', [BillingController::class, 'myTopUps']);
     Route::post('/billing/top-ups', [BillingController::class, 'requestTopUp'])->middleware('throttle:topups');
     Route::post('/billing/upload-slip', [BillingController::class, 'uploadSlip']);
+
+    // Online payment (KBZ Pay / CB Pay / A+ PIN, QR, web) through Octoverse
+    Route::post('/billing/pay', [PaymentController::class, 'start'])->middleware('throttle:payments');
+    Route::post('/billing/pay/{invoice}', [PaymentController::class, 'pay'])->middleware('throttle:payments');
+    Route::get('/billing/pay/{invoice}', [PaymentController::class, 'status']);
 
     // ── Registrar + Super Admin ──
     Route::middleware('role:super_admin,university_admin')->group(function () {
@@ -105,6 +116,7 @@ Route::middleware('auth:sanctum')->group(function () {
         // Credit top-ups: confirm a bank transfer, or correct a balance.
         Route::get('/billing/admin/top-ups', [BillingController::class, 'index']);
         Route::patch('/billing/admin/top-ups/{topUpRequest}', [BillingController::class, 'review']);
+        Route::post('/billing/admin/top-ups/{topUpRequest}/recheck', [BillingController::class, 'recheck']);
         Route::post('/billing/admin/users/{user}/adjust', [BillingController::class, 'adjust']);
 
         Route::get('/activity-logs', [ActivityLogController::class, 'index']);

@@ -7,6 +7,7 @@ use App\Models\CreditTransaction;
 use App\Models\TopUpRequest;
 use App\Models\User;
 use App\Support\CreditLedger;
+use App\Support\Octoverse;
 use App\Support\UploadSafety;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -34,8 +35,11 @@ class BillingController extends Controller
                 'account_number' => config('acvr.credits.bank_account_number'),
             ],
             'pending_top_ups' => TopUpRequest::where('user_id', $user->id)
+                ->where('method', 'bank_transfer')
                 ->where('status', 'pending')
                 ->count(),
+            'online_payment' => Octoverse::configured(),
+            'online_max_credits' => max(1, intdiv((int) config('acvr.octoverse.max_amount', 5000000), max($rate, 1))),
         ]);
     }
 
@@ -86,7 +90,7 @@ class BillingController extends Controller
         $topUp = DB::transaction(function () use ($user, $validated, $rate) {
             User::whereKey($user->getKey())->lockForUpdate()->first();
 
-            if (TopUpRequest::where('user_id', $user->id)->where('status', 'pending')->exists()) {
+            if (TopUpRequest::where('user_id', $user->id)->where('method', 'bank_transfer')->where('status', 'pending')->exists()) {
                 return null;
             }
 
@@ -178,6 +182,15 @@ class BillingController extends Controller
             'review_notes' => 'nullable|string|max:1000',
         ]);
 
+        // Online payments are settled by the gateway result only. Approving by
+        // hand would hand out unpaid credits; rejecting would strand a payment
+        // that is still completing. Use recheck() instead.
+        if ($topUpRequest->isGateway()) {
+            return response()->json([
+                'message' => 'Online payments are confirmed by the payment gateway. Use "Check with gateway" instead.',
+            ], 422);
+        }
+
         // Lock the row and re-read its status inside the transaction. Checking
         // the route-bound copy is not enough: two admins (or one double click)
         // both saw "pending" and both issued the credits — 160 instead of 80
@@ -246,6 +259,35 @@ class BillingController extends Controller
         return response()->json([
             'message' => 'Balance adjusted.',
             'balance' => CreditLedger::balanceOf($user->fresh()),
+        ]);
+    }
+
+    /** Ask the gateway again about an online payment that is still pending. */
+    public function recheck(TopUpRequest $topUpRequest)
+    {
+        if (!$topUpRequest->isGateway() || !$topUpRequest->invoice_no) {
+            return response()->json(['message' => 'Only online payments can be checked with the gateway.'], 422);
+        }
+
+        if ($topUpRequest->status === 'pending') {
+            try {
+                $result = Octoverse::inquiry($topUpRequest->invoice_no);
+            } catch (\RuntimeException $e) {
+                return response()->json(['message' => $e->getMessage()], 502);
+            }
+
+            if ($result) {
+                PaymentController::settle($result, 'admin');
+            }
+        }
+
+        $fresh = $topUpRequest->fresh()->load('user:id,name,email');
+
+        return response()->json([
+            'message' => $fresh->status === 'pending'
+                ? 'The gateway has no completed payment for this invoice yet.'
+                : 'Payment is ' . $fresh->status . '.',
+            'top_up' => $fresh,
         ]);
     }
 }

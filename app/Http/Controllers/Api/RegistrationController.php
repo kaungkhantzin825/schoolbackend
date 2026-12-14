@@ -7,6 +7,7 @@ use App\Models\RegistrationRequest;
 use App\Models\User;
 use App\Support\ActivityLogger;
 use App\Support\FrontendUrl;
+use App\Support\SessionTokens;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Mail;
@@ -64,13 +65,14 @@ class RegistrationController extends Controller
             'description' => 'Verifier account created via public registration',
         ]);
 
-        $token = $user->createToken('verifier_auth_token')->plainTextToken;
+        $issued = SessionTokens::issue($user, 'verifier_auth_token');
 
         return response()->json([
             'message' => 'Registration successful! Your verifier account is ready.',
             'registration' => $registration,
             'user' => $user,
-            'token' => $token,
+            'token' => $issued['token'],
+            'session' => $issued['session'],
             'redirect' => '/verifier/dashboard',
         ], 201);
     }
