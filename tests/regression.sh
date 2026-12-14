@@ -288,7 +288,7 @@ check "each request restarts the idle clock"  yes \
   "$(tinker "echo Laravel\Sanctum\PersonalAccessToken::find(${T%%|*})->last_used_at->gt(now()->subMinute())?'yes':'no';")"
 
 # ══════════════════════════════════════════════════════════════════════
-echo "=== O. Online payment (Octoverse) ==="
+echo "=== O. Visa / Mastercard payment (Octoverse) ==="
 # Invoices are created directly so the callback checks do not depend on the
 # gateway being reachable; one live call checks /billing/pay itself.
 mkinv() { # mkinv <invoice> <credits> -> top-up id
@@ -362,10 +362,8 @@ check "verifier cannot use admin recheck"      403 "$(code -X POST "$API/billing
 INV5="RGT$RANDOM$RANDOM"; mkinv "$INV5" 1 >/dev/null
 check "open online invoice does not block bank top-up" 201 \
   "$(code -X POST "$API/billing/top-ups" -H "Authorization: Bearer $VTOK" $H -H 'Content-Type: application/json' -d '{"credits":1}')"
-check "pay with an expired session asks to restart" 410 \
+check "wallet PIN pay endpoint is removed"     405 \
   "$(code -X POST "$API/billing/pay/$INV5" -H "Authorization: Bearer $VTOK" $H -H 'Content-Type: application/json' -d '{"payment_code":"KBZ_PIN","phone":"09123456789"}')"
-check "bad wallet phone refused"               422 \
-  "$(code -X POST "$API/billing/pay/$INV5" -H "Authorization: Bearer $VTOK" $H -H 'Content-Type: application/json' -d '{"payment_code":"KBZ_PIN","phone":"12345"}')"
 check "summary offers online payment"          true "$(body "$API/billing/summary" -H "Authorization: Bearer $VTOK" $H | json online_payment)"
 
 for u in $UPLOADED; do [ -n "$u" ] && rm -f "public$u"; done

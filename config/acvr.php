@@ -64,7 +64,7 @@ return [
         'bank_account_number' => env('ACVR_BANK_ACCOUNT_NUMBER', ''),
     ],
 
-    // ── Online payment: Octoverse gateway (KBZ Pay / CB Pay / A+ PIN, QR, web) ──
+    // ── Card payment: Visa / Mastercard through the Octoverse gateway ──
     //
     // The three keys come from the merchant key file Octoverse issues. They
     // live in .env only — never in code, the frontend bundle or git.
@@ -80,7 +80,7 @@ return [
         // internet; defaults to APP_URL + /api/billing/octoverse/callback.
         'callback_url' => env('OCTOVERSE_CALLBACK_URL'),
         'timeout'     => (int) env('OCTOVERSE_TIMEOUT', 25),
-        // Largest single online payment (most wallets cap at 5,000,000 MMK).
+        // Largest single card payment, in MMK.
         'max_amount'  => (int) env('OCTOVERSE_MAX_AMOUNT', 5000000),
     ],
 

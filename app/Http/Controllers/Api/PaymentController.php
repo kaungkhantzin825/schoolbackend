@@ -7,10 +7,8 @@ use App\Models\TopUpRequest;
 use App\Models\User;
 use App\Support\CreditLedger;
 use App\Support\FrontendUrl;
-use App\Support\GatewayRefused;
 use App\Support\Octoverse;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
@@ -26,17 +24,20 @@ use RuntimeException;
  */
 class PaymentController extends Controller
 {
-    /** Gateway tokens are valid 15 minutes; keep them a little less. */
-    private const TOKEN_TTL = 14 * 60;
-
+    /** Current state of the caller's invoice; asks the gateway while pending. */
     /** gateway_status of an invoice we gave up on without a gateway answer. */
     public const LOCAL_EXPIRY = 'EXPIRED_LOCAL';
 
-    /** Start a payment: create the invoice and open it at the gateway. */
+    /**
+     * Start a Visa / Mastercard payment: create the invoice and open it on the
+     * gateway's own page. The card number, expiry and CVV are typed there and
+     * go straight to Octoverse — they never touch this server, which keeps
+     * ACVR out of PCI-DSS card-data scope.
+     */
     public function start(Request $request)
     {
         if (!Octoverse::configured()) {
-            return response()->json(['message' => 'Online payment is not available yet. Please use bank transfer.'], 503);
+            return response()->json(['message' => 'Card payment is not available yet. Please use bank transfer.'], 503);
         }
 
         $rate = (int) config('acvr.credits.mmk_per_credit', 1000);
@@ -79,81 +80,18 @@ class PaymentController extends Controller
             return response()->json(['message' => $e->getMessage()], 502);
         }
 
-        $methods = [];
-        if (!empty($token['accessToken']) && !empty($token['paymentToken'])) {
-            Cache::put($this->cacheKey($topUp), [
-                'access' => $token['accessToken'],
-                'payment' => $token['paymentToken'],
-            ], self::TOKEN_TTL);
-
-            try {
-                $methods = Octoverse::paymentList($token['accessToken'], $token['paymentToken']);
-            } catch (RuntimeException $e) {
-                // The hosted page still works without the list.
-                $methods = [];
-            }
+        if (empty($token['paymenturl'])) {
+            return response()->json(['message' => 'The payment gateway did not return a payment page.'], 502);
         }
 
         return response()->json([
             'invoice_no' => $topUp->invoice_no,
             'credits' => $topUp->credits,
             'amount_mmk' => $topUp->amount_mmk,
-            'payment_url' => $token['paymenturl'] ?? null,
-            'methods' => $methods,
-            'expires_in' => self::TOKEN_TTL,
+            'payment_url' => $token['paymenturl'],
         ], 201);
     }
 
-    /** Pay an open invoice with one method (KBZ_PIN, CB_PIN, QR, web …). */
-    public function pay(Request $request, string $invoice)
-    {
-        $topUp = $this->ownInvoice($request, $invoice);
-
-        $validated = $request->validate([
-            'payment_code' => ['required', 'string', 'max:40', 'regex:/^[A-Z0-9_]+$/'],
-            'phone' => ['nullable', 'string', 'regex:/^09\d{7,9}$/'],
-            'name' => 'nullable|string|min:3|max:30',
-        ]);
-
-        if ($topUp->status !== 'pending') {
-            return response()->json(['message' => 'This payment is already ' . $topUp->status . '.'], 422);
-        }
-
-        $tokens = Cache::get($this->cacheKey($topUp));
-        if (!$tokens) {
-            return response()->json([
-                'message' => 'This payment session has expired. Please start a new payment.',
-            ], 410);
-        }
-
-        $payer = array_filter([
-            'phoneNo' => $validated['phone'] ?? null,
-            'name' => $validated['name'] ?? null,
-        ]);
-
-        // The gateway requires phoneNo on every dopay; wallets that push the
-        // request use it to find the account.
-        if (empty($payer['phoneNo'])) {
-            return response()->json([
-                'message' => 'Enter the phone number registered with your wallet (09xxxxxxxxx).',
-                'errors' => ['phone' => ['Phone number is required.']],
-            ], 422);
-        }
-
-        try {
-            $next = Octoverse::doPay($tokens['access'], $tokens['payment'], $validated['payment_code'], $payer);
-        } catch (GatewayRefused $e) {
-            return response()->json(['message' => $e->getMessage(), 'code' => $e->respCode], 422);
-        } catch (RuntimeException $e) {
-            return response()->json(['message' => $e->getMessage()], 502);
-        }
-
-        $topUp->update(['payment_code' => $validated['payment_code']]);
-
-        return response()->json(['invoice_no' => $topUp->invoice_no, 'next' => $next]);
-    }
-
-    /** Current state of the caller's invoice; asks the gateway while pending. */
     public function status(Request $request, string $invoice)
     {
         $topUp = $this->ownInvoice($request, $invoice);
@@ -263,7 +201,7 @@ class PaymentController extends Controller
                     CreditLedger::topUp(
                         $user,
                         $row->credits,
-                        'Online payment — ' . number_format($row->amount_mmk) . ' MMK'
+                        'Card payment — ' . number_format($row->amount_mmk) . ' MMK'
                             . ($gateway['payment_code'] ? ' via ' . $gateway['payment_code'] : '')
                             . ($gateway['gateway_ref'] ? ' (ref: ' . $gateway['gateway_ref'] . ')' : ''),
                         $row->id
@@ -318,10 +256,6 @@ class PaymentController extends Controller
         ];
     }
 
-    private function cacheKey(TopUpRequest $t): string
-    {
-        return 'octoverse:tokens:' . $t->invoice_no;
-    }
 
     private function callbackUrl(): string
     {

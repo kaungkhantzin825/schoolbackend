@@ -7,10 +7,11 @@ use Illuminate\Support\Facades\Log;
 use RuntimeException;
 
 /**
- * Client for the Octoverse payment gateway (Myanmar Payment Solution Services).
+ * Client for the Octoverse payment gateway (Myanmar Payment Solution Services),
+ * used for Visa / Mastercard top-ups through its hosted payment page.
  *
  * Request bodies are JWT (HS256, signed with the merchant Secret Key);
- * payer details and every payment result are AES-128-ECB with the Data Key.
+ * every payment result is AES-128-ECB with the Data Key.
  * The keys come from config('acvr.octoverse') — never from the client.
  */
 class Octoverse
@@ -132,59 +133,6 @@ class Octoverse
         }
 
         return self::jwtDecode($res['data']);
-    }
-
-    /** Payment methods this merchant is subscribed to, flattened. */
-    public static function paymentList(string $accessToken, string $paymentToken): array
-    {
-        $res = self::post('/getAvailablePaymentsList', ['paymentToken' => $paymentToken], $accessToken);
-
-        $methods = [];
-        foreach (($res['data']['paymentList'] ?? []) as $group) {
-            foreach (($group['payments'] ?? []) as $p) {
-                if (empty($p['paymentCode'])) {
-                    continue;
-                }
-                $inputs = array_keys((array) ($p['input'] ?? []));
-                $methods[] = [
-                    'code' => (string) $p['paymentCode'],
-                    'name' => (string) ($p['paymentName'] ?? $p['paymentCode']),
-                    'logo' => isset($p['logo']) ? (string) $p['logo'] : null,
-                    'type' => (string) ($group['paymentType'] ?? ''),
-                    'needs_phone' => in_array('phoneNo', $inputs, true),
-                ];
-            }
-        }
-
-        return $methods;
-    }
-
-    /**
-     * Start one method. The gateway answers with redirectUrl (web), qrImg
-     * (QR), deeplink (CB/KBZ/A+ PIN) or a text message (push to the wallet).
-     */
-    public static function doPay(string $accessToken, string $paymentToken, string $paymentCode, array $payer): array
-    {
-        $res = self::post('/dopay', [
-            'paymentCode' => $paymentCode,
-            'paymentToken' => $paymentToken,
-            'payData' => self::encrypt($payer),
-        ], $accessToken);
-
-        $data = $res['data'] ?? null;
-
-        if (is_array($data)) {
-            return array_filter([
-                'redirect_url' => $data['redirectUrl'] ?? null,
-                'qr_img' => $data['qrImg'] ?? null,
-                'deeplink' => $data['deeplink'] ?? null,
-                'message' => isset($data['message']) ? (string) $data['message'] : null,
-            ]);
-        }
-
-        return ['message' => is_string($data) && $data !== ''
-            ? $data
-            : 'A payment request was sent to your wallet app. Open it and confirm the payment.'];
     }
 
     /** Ask the gateway for an invoice's result; null when it has none yet. */

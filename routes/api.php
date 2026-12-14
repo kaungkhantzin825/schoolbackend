@@ -81,9 +81,8 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::post('/billing/top-ups', [BillingController::class, 'requestTopUp'])->middleware('throttle:topups');
     Route::post('/billing/upload-slip', [BillingController::class, 'uploadSlip']);
 
-    // Online payment (KBZ Pay / CB Pay / A+ PIN, QR, web) through Octoverse
+    // Visa / Mastercard payment through the Octoverse hosted page
     Route::post('/billing/pay', [PaymentController::class, 'start'])->middleware('throttle:payments');
-    Route::post('/billing/pay/{invoice}', [PaymentController::class, 'pay'])->middleware('throttle:payments');
     Route::get('/billing/pay/{invoice}', [PaymentController::class, 'status']);
 
     // ── Registrar + Super Admin ──
