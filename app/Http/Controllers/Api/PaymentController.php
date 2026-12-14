@@ -3,9 +3,10 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
-use App\Models\TopUpRequest;
+use App\Models\University;
 use App\Models\User;
-use App\Support\CreditLedger;
+use App\Models\VerificationLog;
+use App\Models\VerificationOrder;
 use App\Support\FrontendUrl;
 use App\Support\Octoverse;
 use Illuminate\Http\Request;
@@ -15,105 +16,110 @@ use Illuminate\Support\Str;
 use RuntimeException;
 
 /**
- * Online credit top-ups through the Octoverse gateway.
+ * Pay-per-verification by Visa / Mastercard through the Octoverse gateway.
  *
- * Credits are issued only by settle(), only on a decrypted SUCCESS result
- * whose merchant and amount match the invoice, and only on the row's single
+ *   checkout → gateway's hosted card page → callback / status poll → settle()
+ *
+ * The check runs only inside settle(), only on a decrypted SUCCESS result
+ * whose merchant and amount match the order, and only on the order's single
  * transition out of `pending` (row locked) — so a callback, a status poll and
- * the sweeper racing each other still credit once.
+ * the sweeper racing each other still produce exactly one verification.
+ *
+ * Card number, expiry and CVV are typed on Octoverse's page and never touch
+ * this server, which keeps ACVR out of PCI-DSS card-data scope.
  */
 class PaymentController extends Controller
 {
-    /** Current state of the caller's invoice; asks the gateway while pending. */
-    /** gateway_status of an invoice we gave up on without a gateway answer. */
+    /** gateway_status of an order we gave up on without a gateway answer. */
     public const LOCAL_EXPIRY = 'EXPIRED_LOCAL';
 
-    /**
-     * Start a Visa / Mastercard payment: create the invoice and open it on the
-     * gateway's own page. The card number, expiry and CVV are typed there and
-     * go straight to Octoverse — they never touch this server, which keeps
-     * ACVR out of PCI-DSS card-data scope.
-     */
-    public function start(Request $request)
+    /** Prices shown on the verification form (display only — the server prices each checkout itself). */
+    public function pricing(Request $request)
     {
-        if (!Octoverse::configured()) {
-            return response()->json(['message' => 'Card payment is not available yet. Please use bank transfer.'], 503);
-        }
-
-        $rate = (int) config('acvr.credits.mmk_per_credit', 1000);
-        $maxCredits = max(1, intdiv((int) config('acvr.octoverse.max_amount', 5000000), max($rate, 1)));
-
-        $validated = $request->validate([
-            'credits' => "required|integer|min:1|max:$maxCredits",
-        ]);
-
-        $user = $request->user();
-
-        $topUp = TopUpRequest::create([
-            'user_id' => $user->id,
-            'credits' => $validated['credits'],
-            'amount_mmk' => $validated['credits'] * $rate,
-            'method' => 'octoverse',
-            'status' => 'pending',
-        ]);
-
-        // ≤20 chars and never reused: id + random tail.
-        $topUp->invoice_no = 'AC' . str_pad((string) $topUp->id, 8, '0', STR_PAD_LEFT) . strtoupper(Str::random(10));
-        $topUp->save();
-
-        try {
-            $token = Octoverse::requestToken(
-                $topUp->invoice_no,
-                $topUp->amount_mmk,
-                FrontendUrl::path('/payment/return', $request),
-                $this->callbackUrl(),
-                ['userDefination1' => 'topup:' . $topUp->id]
-            );
-        } catch (RuntimeException $e) {
-            $topUp->update([
-                'status' => 'rejected',
-                'gateway_status' => 'ERROR',
-                'review_notes' => 'Could not open the payment.',
-                'gateway_message' => Str::limit($e->getMessage(), 250),
-            ]);
-
-            return response()->json(['message' => $e->getMessage()], 502);
-        }
-
-        if (empty($token['paymenturl'])) {
-            return response()->json(['message' => 'The payment gateway did not return a payment page.'], 502);
-        }
-
         return response()->json([
-            'invoice_no' => $topUp->invoice_no,
-            'credits' => $topUp->credits,
-            'amount_mmk' => $topUp->amount_mmk,
-            'payment_url' => $token['paymenturl'],
-        ], 201);
+            'requires_payment' => VerificationController::requiresPayment($request->user()),
+            'card_available' => Octoverse::configured(),
+            'recent_mmk' => (int) config('acvr.pricing.recent_mmk', 1000),
+            'archive_mmk' => (int) config('acvr.pricing.archive_mmk', 5000),
+            'recent_from_year' => now()->year - 2,
+        ]);
     }
 
+    /** Pay for a typed search. */
+    public function checkoutSearch(Request $request)
+    {
+        $v = $request->validate(VerificationController::searchRules());
+
+        if ($blocked = $this->unavailable()) {
+            return $blocked;
+        }
+
+        return $this->open($request, 'search', VerificationController::priceFor('search', (int) $v['graduation_year']), [
+            'university_id' => (int) $v['university_id'],
+            'graduate_name' => $v['graduate_name'],
+            'father_name' => $v['father_name'],
+            'degree' => $v['degree'],
+            'graduation_year' => (int) $v['graduation_year'],
+            'notes' => $v['notes'] ?? null,
+        ]);
+    }
+
+    /** Pay for a certificate upload. The scan is stored now, used once paid. */
+    public function checkoutDocument(Request $request)
+    {
+        $request->validate(VerificationController::documentRules());
+
+        if ($blocked = $this->unavailable()) {
+            return $blocked;
+        }
+
+        try {
+            [$stored, $original] = VerificationController::storeDocument($request->file('document'));
+        } catch (RuntimeException $e) {
+            return response()->json(['message' => $e->getMessage()], 500);
+        }
+
+        $response = $this->open($request, 'document', VerificationController::priceFor('document'), [
+            'university_id' => (int) $request->university_id,
+            'notes' => $request->notes,
+            'document_file' => $stored,
+            'document_name' => $original,
+        ]);
+
+        // The gateway refused: nothing will ever reference the scan.
+        if ($response->getStatusCode() >= 400) {
+            @unlink(VerificationController::documentDirectory() . DIRECTORY_SEPARATOR . $stored);
+        }
+
+        return $response;
+    }
+
+    /** State of the caller's order; asks the gateway while it is pending. */
     public function status(Request $request, string $invoice)
     {
-        $topUp = $this->ownInvoice($request, $invoice);
+        $order = VerificationOrder::where('invoice_no', $invoice)
+            ->where('user_id', $request->user()->id)
+            ->first();
 
-        if ($topUp->status === 'pending' && Octoverse::configured()) {
+        abort_unless($order, 404, 'Payment not found.');
+
+        if ($order->status === 'pending' && Octoverse::configured()) {
             try {
-                $result = Octoverse::inquiry($topUp->invoice_no);
-                if ($result) {
-                    $topUp = self::settle($result, 'inquiry') ?? $topUp;
+                if ($result = Octoverse::inquiry($order->invoice_no)) {
+                    self::settle($result, 'inquiry');
                 }
             } catch (RuntimeException $e) {
                 // Not fatal: the callback or the sweeper will settle it.
             }
         }
 
-        return response()->json($this->present($topUp->fresh()));
+        return response()->json(self::present($order->fresh()));
     }
 
     /**
      * Server-to-server result from Octoverse. Unauthenticated by design; the
      * payload is trusted only because it decrypts with our Data Key and names
-     * our merchant ID and an invoice we issued for that exact amount.
+     * our merchant ID and an order we issued for that exact amount.
      */
     public function callback(Request $request)
     {
@@ -130,11 +136,49 @@ class PaymentController extends Controller
         return response()->json(['respCode' => '0000', 'respMsg' => 'Success']);
     }
 
+    /** Super Admin: every card payment, newest first. */
+    public function adminIndex(Request $request)
+    {
+        $query = VerificationOrder::with(['user:id,name,email', 'log:id,request_ref,status,result']);
+
+        if ($request->filled('status')) {
+            $query->where('status', $request->status);
+        }
+
+        $page = $query->orderByDesc('id')->paginate($this->perPage($request, 50, 200));
+        $page->getCollection()->each->makeHidden('payload');
+
+        return response()->json($page);
+    }
+
+    /** Super Admin: ask the gateway again about a pending payment. */
+    public function adminRecheck(VerificationOrder $order)
+    {
+        if ($order->status === 'pending') {
+            try {
+                if ($result = Octoverse::inquiry($order->invoice_no)) {
+                    self::settle($result, 'admin');
+                }
+            } catch (RuntimeException $e) {
+                return response()->json(['message' => $e->getMessage()], 502);
+            }
+        }
+
+        $fresh = $order->fresh()->load(['user:id,name,email', 'log:id,request_ref,status,result'])->makeHidden('payload');
+
+        return response()->json([
+            'message' => $fresh->status === 'pending'
+                ? 'The gateway has no completed payment for this invoice yet.'
+                : 'Payment is ' . $fresh->status . '.',
+            'order' => $fresh,
+        ]);
+    }
+
     /**
-     * Apply a decrypted gateway result to its invoice. Idempotent.
-     * Returns the row, or null if the result is not for one of our invoices.
+     * Apply a decrypted gateway result to its order and, on success, run the
+     * verification. Idempotent. Null if the result is not for our order.
      */
-    public static function settle(array $d, string $source): ?TopUpRequest
+    public static function settle(array $d, string $source): ?VerificationOrder
     {
         $invoice = (string) ($d['invoiceNo'] ?? '');
 
@@ -145,12 +189,9 @@ class PaymentController extends Controller
         }
 
         return DB::transaction(function () use ($d, $invoice, $source) {
-            $row = TopUpRequest::where('invoice_no', $invoice)
-                ->where('method', 'octoverse')
-                ->lockForUpdate()
-                ->first();
+            $order = VerificationOrder::where('invoice_no', $invoice)->lockForUpdate()->first();
 
-            if (!$row) {
+            if (!$order) {
                 Log::warning('Octoverse result for unknown invoice', ['invoice' => $invoice, 'source' => $source]);
 
                 return null;
@@ -160,15 +201,16 @@ class PaymentController extends Controller
             $status = strtoupper((string) ($d['status'] ?? ''));
             $success = $status === 'SUCCESS' && $respCode === '0000';
 
-            // We expire abandoned invoices locally; a payment that still lands
-            // afterwards must be credited, not lost.
-            $reopenable = $success && $row->status === 'rejected' && $row->gateway_status === self::LOCAL_EXPIRY;
+            // We expire abandoned orders locally; a payment that still lands
+            // afterwards must be honoured, not lost.
+            $reopenable = $success && $order->status === 'failed' && $order->gateway_status === self::LOCAL_EXPIRY;
 
-            if ($row->status !== 'pending' && !$reopenable) {
-                return $row; // already settled — a repeat callback is a no-op
+            if ($order->status !== 'pending' && !$reopenable) {
+                return $order; // already settled — a repeat callback is a no-op
             }
+
             $gateway = [
-                'payment_code' => Str::limit((string) ($d['paymentCode'] ?? $row->payment_code), 40, ''),
+                'payment_code' => Str::limit((string) ($d['paymentCode'] ?? ''), 40, '') ?: null,
                 'gateway_ref' => Str::limit((string) ($d['tranrefNo'] ?? ''), 64, '') ?: null,
                 'bank_ref' => Str::limit((string) ($d['bankTranrefNo'] ?? ''), 64, '') ?: null,
                 'gateway_status' => Str::limit($status ?: $respCode, 20, ''),
@@ -179,86 +221,133 @@ class PaymentController extends Controller
                 $paid = (int) round((float) ($d['reqAmount'] ?? $d['txnAmount'] ?? -1));
                 $currency = strtoupper((string) ($d['currencyCode'] ?? 'MMK'));
 
-                if ($paid !== (int) $row->amount_mmk || $currency !== 'MMK') {
+                if ($paid !== (int) $order->amount_mmk || $currency !== 'MMK') {
                     Log::error('Octoverse amount mismatch', [
-                        'invoice' => $invoice, 'expected' => $row->amount_mmk, 'paid' => $paid, 'currency' => $currency,
+                        'invoice' => $invoice, 'expected' => $order->amount_mmk, 'paid' => $paid, 'currency' => $currency,
                     ]);
-                    $row->update($gateway + ['gateway_message' => 'Amount mismatch — needs manual review']);
+                    $order->update($gateway + ['gateway_message' => 'Amount mismatch — needs manual review']);
 
-                    return $row;
+                    return $order;
                 }
 
-                $row->update($gateway + [
-                    'status' => 'approved',
-                    'paid_at' => now(),
-                    'reviewed_at' => now(),
-                    'review_notes' => 'Paid online',
-                    'reference' => $gateway['gateway_ref'],
-                ]);
+                $order->update($gateway + ['status' => 'paid', 'paid_at' => now()]);
+                self::fulfil($order);
 
-                $user = User::find($row->user_id);
-                if ($user) {
-                    CreditLedger::topUp(
-                        $user,
-                        $row->credits,
-                        'Card payment — ' . number_format($row->amount_mmk) . ' MMK'
-                            . ($gateway['payment_code'] ? ' via ' . $gateway['payment_code'] : '')
-                            . ($gateway['gateway_ref'] ? ' (ref: ' . $gateway['gateway_ref'] . ')' : ''),
-                        $row->id
-                    );
-                }
-
-                return $row;
+                return $order;
             }
 
             if (in_array($respCode, Octoverse::FINAL_FAILURES, true)) {
-                $row->update($gateway + [
-                    'status' => 'rejected',
-                    'reviewed_at' => now(),
-                    'review_notes' => $gateway['gateway_message'] ?: 'Payment was not completed.',
-                ]);
+                $order->update($gateway + ['status' => 'failed']);
 
-                return $row;
+                return $order;
             }
 
-            $row->update($gateway);
+            $order->update($gateway);
 
-            return $row;
+            return $order;
         });
+    }
+
+    /** Run the paid-for verification. Called once, under the order's lock. */
+    private static function fulfil(VerificationOrder $order): void
+    {
+        $user = User::find($order->user_id);
+        if (!$user || $order->verification_log_id) {
+            return;
+        }
+
+        $p = $order->payload;
+
+        if ($order->kind === 'document') {
+            $log = VerificationController::createDocumentLog($p, $user);
+        } else {
+            $log = VerificationLog::find(VerificationController::runSearch($p, $user)['log_id']);
+        }
+
+        $order->update(['verification_log_id' => $log->id]);
     }
 
     // ── helpers ──────────────────────────────────────────────────────────
 
-    private function ownInvoice(Request $request, string $invoice): TopUpRequest
+    private function unavailable()
     {
-        $row = TopUpRequest::where('invoice_no', $invoice)
-            ->where('method', 'octoverse')
-            ->where('user_id', $request->user()->id)
-            ->first();
+        if (!Octoverse::configured()) {
+            return response()->json(['message' => 'Card payment is not available right now. Please try again later.'], 503);
+        }
 
-        abort_unless($row, 404, 'Payment not found.');
-
-        return $row;
+        return null;
     }
 
-    private function present(TopUpRequest $t): array
+    private function open(Request $request, string $kind, int $amount, array $payload)
     {
-        return [
-            'invoice_no' => $t->invoice_no,
-            'status' => $t->status,
-            'credits' => $t->credits,
-            'amount_mmk' => $t->amount_mmk,
-            'payment_code' => $t->payment_code,
-            'reference' => $t->gateway_ref,
-            'message' => $t->status === 'rejected' ? $t->review_notes : null,
-            'paid_at' => $t->paid_at,
-            'balance' => CreditLedger::balanceOf($t->user()->first()),
+        $order = VerificationOrder::create([
+            'user_id' => $request->user()->id,
+            'invoice_no' => 'AV' . strtoupper(Str::random(18)),
+            'kind' => $kind,
+            'amount_mmk' => $amount,
+            'payload' => $payload,
+            'status' => 'pending',
+        ]);
+
+        try {
+            $token = Octoverse::requestToken(
+                $order->invoice_no,
+                $order->amount_mmk,
+                FrontendUrl::path('/payment/return', $request),
+                config('acvr.octoverse.callback_url') ?: url('/api/billing/octoverse/callback'),
+                ['userDefination1' => 'order:' . $order->id]
+            );
+        } catch (RuntimeException $e) {
+            $order->update([
+                'status' => 'failed',
+                'gateway_status' => 'ERROR',
+                'gateway_message' => Str::limit($e->getMessage(), 250),
+            ]);
+
+            return response()->json(['message' => $e->getMessage()], 502);
+        }
+
+        if (empty($token['paymenturl'])) {
+            $order->update(['status' => 'failed', 'gateway_status' => 'ERROR', 'gateway_message' => 'No payment page']);
+
+            return response()->json(['message' => 'The payment gateway did not return a payment page.'], 502);
+        }
+
+        return response()->json([
+            'invoice_no' => $order->invoice_no,
+            'amount_mmk' => $order->amount_mmk,
+            'payment_url' => $token['paymenturl'],
+        ], 201);
+    }
+
+    /** What the return page needs to show the result. */
+    private static function present(VerificationOrder $order): array
+    {
+        $p = $order->payload ?? [];
+
+        $out = [
+            'invoice_no' => $order->invoice_no,
+            'status' => $order->status,
+            'kind' => $order->kind,
+            'amount_mmk' => $order->amount_mmk,
+            'message' => $order->status === 'failed' ? ($order->gateway_message ?: 'Payment was not completed.') : null,
+            'university' => University::find($p['university_id'] ?? null),
+            'form' => $order->kind === 'search' ? [
+                'graduateName' => $p['graduate_name'] ?? '',
+                'fatherName' => $p['father_name'] ?? '',
+                'degree' => $p['degree'] ?? '',
+                'graduationYear' => (string) ($p['graduation_year'] ?? ''),
+            ] : [
+                'graduateName' => pathinfo((string) ($p['document_name'] ?? ''), PATHINFO_FILENAME),
+            ],
+            'document_name' => $p['document_name'] ?? null,
+            'result' => null,
         ];
-    }
 
+        if ($order->status === 'paid' && $order->verification_log_id && ($log = VerificationLog::find($order->verification_log_id))) {
+            $out['result'] = VerificationController::present($log);
+        }
 
-    private function callbackUrl(): string
-    {
-        return config('acvr.octoverse.callback_url') ?: url('/api/billing/octoverse/callback');
+        return $out;
     }
 }

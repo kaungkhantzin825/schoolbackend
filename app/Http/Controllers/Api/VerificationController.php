@@ -4,11 +4,12 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Models\RegistrationRequest;
-use App\Support\CreditLedger;
+use App\Models\User;
 use App\Support\UploadSafety;
 use App\Models\Student;
 use App\Models\VerificationLog;
 use Illuminate\Http\Request;
+use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\DB;
 use RuntimeException;
 
@@ -19,57 +20,93 @@ class VerificationController extends Controller
      *
      * Unescaped, a verifier who typed `%` for name, father and degree matched
      * EVERY graduate of that year and got back a real person's NRC and date of
-     * birth — a way to dump the registry one credit at a time.
+     * birth — a way to dump the registry one paid check at a time.
      */
     private static function contains(?string $value): string
     {
         return '%' . addcslashes((string) $value, '\\%_') . '%';
     }
 
-    /**
-     * The request was valid — the verifier simply cannot afford it. Carries
-     * the shortfall so the client can prompt a top-up instead of guessing.
-     */
-    private function insufficientCredits($actor, int $price)
+    /** Verifiers pay by card for each check; staff verify as part of their job. */
+    public static function requiresPayment(?User $user): bool
     {
-        $balance = CreditLedger::balanceOf($actor);
-
-        return response()->json([
-            'message' => 'Not enough credits for this check. It costs ' . $price
-                . ' credit' . ($price === 1 ? '' : 's') . ', and your balance is ' . $balance . '.',
-            'error' => 'INSUFFICIENT_CREDITS',
-            'required_credits' => $price,
-            'credit_balance' => $balance,
-        ], 402);
+        return $user !== null && $user->role === 'verifier';
     }
 
-    public function verify(Request $request)
+    /** Graduates of the current year and the two before get an instant answer. */
+    public static function isRecentYear(int $year): bool
     {
-        $request->validate([
+        return $year >= now()->year - 2;
+    }
+
+    /**
+     * Price in MMK, decided from what the verifier typed — never from the
+     * search result, or the price itself would reveal whether a record exists
+     * before anyone has paid.
+     */
+    public static function priceFor(string $kind, ?int $year = null): int
+    {
+        if ($kind === 'search' && $year !== null && self::isRecentYear($year)) {
+            return (int) config('acvr.pricing.recent_mmk', 1000);
+        }
+
+        return (int) config('acvr.pricing.archive_mmk', 5000);
+    }
+
+    /** Bounded to the columns they are stored in: longer values (or a year outside MySQL's YEAR range) used to surface as a 500. */
+    public static function searchRules(): array
+    {
+        return [
             'university_id' => 'required|exists:universities,id',
-            // Bounded to the columns they are stored in: longer values (or a
-            // year outside MySQL's YEAR range) used to surface as a 500.
             'graduate_name' => 'required|string|max:255',
             'father_name' => 'required|string|max:255',
             'degree' => 'required|string|max:255',
             'graduation_year' => 'required|integer|min:1901|max:' . (date('Y') + 1),
             'notes' => 'nullable|string|max:1000',
-        ]);
+        ];
+    }
 
-        // Identify the verifier from their signed-in account rather than from
-        // anything they type. The route requires authentication, so there is
-        // always an actor — no more "Anonymous / Unknown" rows in the logs.
-        $actor = $request->user();
-        $organisation = RegistrationRequest::where('email', $actor->email)
-            ->latest('id')
-            ->first();
+    public static function documentRules(): array
+    {
+        return [
+            'university_id' => 'required|exists:universities,id',
+            'document' => 'required|file|mimes:pdf,jpg,jpeg,png|max:5120',
+            'notes' => 'nullable|string|max:1000',
+        ];
+    }
 
-        // Search for student
-        $student = Student::where('university_id', $request->university_id)
-            ->where('graduate_name', 'like', self::contains($request->graduate_name))
-            ->where('father_name', 'like', self::contains($request->father_name))
-            ->where('degree', 'like', self::contains($request->degree))
-            ->where('graduation_year', $request->graduation_year)
+    private function paymentRequired()
+    {
+        return response()->json([
+            'message' => 'Please pay for this verification by Visa / Mastercard.',
+            'error' => 'PAYMENT_REQUIRED',
+        ], 402);
+    }
+
+    public function verify(Request $request)
+    {
+        $validated = $request->validate(self::searchRules());
+
+        if (self::requiresPayment($request->user())) {
+            return $this->paymentRequired();
+        }
+
+        return response()->json(self::runSearch($validated, $request->user()));
+    }
+
+    /**
+     * Run a typed search and record it. Used directly by staff, and by the
+     * payment flow once a verifier's card payment has succeeded.
+     */
+    public static function runSearch(array $v, User $actor): array
+    {
+        $organisation = RegistrationRequest::where('email', $actor->email)->latest('id')->first();
+
+        $student = Student::where('university_id', $v['university_id'])
+            ->where('graduate_name', 'like', self::contains($v['graduate_name']))
+            ->where('father_name', 'like', self::contains($v['father_name']))
+            ->where('degree', 'like', self::contains($v['degree']))
+            ->where('graduation_year', $v['graduation_year'])
             ->first();
 
         $slaDueAt = null;
@@ -78,86 +115,54 @@ class VerificationController extends Controller
             $result = 'verified';
             $status = 'success';
         } else {
-            // Only the last 3 graduation years get an instant "not found" —
-            // older/archived records go to manual registrar review instead
-            // (mirrors each university's verification_notice wording).
-            $instantFromYear = now()->year - 2;
-            $isRecentYear = $request->graduation_year >= $instantFromYear;
-
+            // Only recent graduation years get an instant "not found" —
+            // older/archived records go to manual registrar review instead.
             $result = 'not_found';
-            $status = $isRecentYear ? 'failed' : 'pending';
-            $slaDueAt = $isRecentYear ? null : now()->addDays(5);
+            $recent = self::isRecentYear((int) $v['graduation_year']);
+            $status = $recent ? 'failed' : 'pending';
+            $slaDueAt = $recent ? null : now()->addDays(5);
         }
 
-        // Price depends on which route the request actually took: a pending
-        // result means a registrar has to read paper records, which costs far
-        // more than the indexed lookup an instant answer came from.
-        $priceKind = $status === 'pending' ? 'archive_review' : 'instant_check';
-        $price = CreditLedger::priceOf($priceKind);
-
-        // Cheap early refusal for the common case. NOT the real guard — under
-        // concurrent requests this reads a balance another request may have
-        // just spent. The locked charge below is what actually decides.
-        if (CreditLedger::isBillable($actor) && CreditLedger::balanceOf($actor) < $price) {
-            return $this->insufficientCredits($actor, $price);
-        }
-
-        // The log and its charge commit together or not at all. Created
-        // separately, a charge refused by a concurrent spend left an unbilled
-        // log behind (an archive request would reach the registrar for free)
-        // and surfaced to the verifier as a 500.
-        try {
-            $log = DB::transaction(function () use ($request, $student, $actor, $organisation, $result, $status, $slaDueAt, $price) {
-                $log = VerificationLog::create([
-                    'university_id' => $request->university_id,
-                    'student_id' => $student?->id,
-                    'verifier_name' => $actor->name,
-                    'verifier_email' => $actor->email,
-                    'organization_type' => $organisation?->organization_type ?? '—',
-                    'organization_name' => $organisation?->organization_name ?? $actor->name,
-                    'searched_name' => $request->graduate_name,
-                    'searched_father_name' => $request->father_name,
-                    'searched_degree' => $request->degree,
-                    'searched_year' => $request->graduation_year,
-                    'result' => $result,
-                    'status' => $status,
-                    'sla_due_at' => $slaDueAt,
-                    'notes' => $request->notes,
-                ]);
-
-                if ($status === 'pending') {
-                    $log->update(['request_ref' => 'VR-' . str_pad((string) $log->id, 4, '0', STR_PAD_LEFT)]);
-                }
-
-                CreditLedger::charge(
-                    $actor,
-                    $price,
-                    $status === 'pending' ? 'Archive review request' : 'Instant credential check',
-                    $log
-                );
-
-                return $log;
-            });
-        } catch (RuntimeException $e) {
-            if ($e->getMessage() === CreditLedger::INSUFFICIENT) {
-                return $this->insufficientCredits($actor->fresh(), $price);
-            }
-
-            throw $e;
-        }
-
-        return response()->json([
-            'verified' => (bool) $student,
+        $log = VerificationLog::create([
+            'university_id' => $v['university_id'],
+            'student_id' => $student?->id,
+            'verifier_name' => $actor->name,
+            'verifier_email' => $actor->email,
+            'organization_type' => $organisation?->organization_type ?? '—',
+            'organization_name' => $organisation?->organization_name ?? $actor->name,
+            'searched_name' => $v['graduate_name'],
+            'searched_father_name' => $v['father_name'],
+            'searched_degree' => $v['degree'],
+            'searched_year' => $v['graduation_year'],
             'result' => $result,
             'status' => $status,
-            'pending' => $status === 'pending',
-            'student' => $student ? $student->load('university') : null,
+            'sla_due_at' => $slaDueAt,
+            'notes' => $v['notes'] ?? null,
+        ]);
+
+        if ($status === 'pending') {
+            $log->update(['request_ref' => 'VR-' . str_pad((string) $log->id, 4, '0', STR_PAD_LEFT)]);
+        }
+
+        return self::present($log->fresh());
+    }
+
+    /** The result shape the verification result page reads. */
+    public static function present(VerificationLog $log): array
+    {
+        $student = $log->student_id ? Student::with('university')->find($log->student_id) : null;
+
+        return [
+            'verified' => $log->result === 'verified',
+            'result' => $log->result,
+            'status' => $log->status,
+            'pending' => $log->status === 'pending',
+            'student' => $log->result === 'verified' ? $student : null,
             'log_id' => $log->id,
             'request_ref' => $log->request_ref,
             'sla_due_at' => $log->sla_due_at,
-            'credits_charged' => CreditLedger::isBillable($actor) ? $price : 0,
-            'credit_balance' => CreditLedger::balanceOf($actor->fresh()),
-        ]);
+            'document_name' => $log->document_name,
+        ];
     }
 
     /**
@@ -165,126 +170,102 @@ class VerificationController extends Controller
      *
      * This is the path for older, Myanmar-language degrees that cannot be
      * typed into the search form — the registrar reads the scan and decides.
-     * It always lands as `pending`: there is nothing to match on until a
-     * human opens the document, so it must never report an instant result.
+     * It always lands as `pending`.
      */
     public function submitWithDocument(Request $request)
     {
-        $request->validate([
-            'university_id' => 'required|exists:universities,id',
-            'document' => 'required|file|mimes:pdf,jpg,jpeg,png|max:5120',
-            'notes' => 'nullable|string|max:1000',
-        ]);
+        $request->validate(self::documentRules());
 
-        $actor = $request->user();
-
-        // Checked before the file is written, so a verifier who cannot afford
-        // the review does not leave an orphaned upload on disk.
-        $uploadPrice = CreditLedger::priceOf('archive_review');
-
-        if (CreditLedger::isBillable($actor) && CreditLedger::balanceOf($actor) < $uploadPrice) {
-            return $this->insufficientCredits($actor, $uploadPrice);
+        if (self::requiresPayment($request->user())) {
+            return $this->paymentRequired();
         }
 
-        $organisation = RegistrationRequest::where('email', $actor->email)
-            ->latest('id')
-            ->first();
+        try {
+            [$stored, $original] = self::storeDocument($request->file('document'));
+        } catch (RuntimeException $e) {
+            return response()->json(['message' => $e->getMessage()], 500);
+        }
 
-        $file = $request->file('document');
-        $directory = public_path('uploads/verification-documents');
+        $log = self::createDocumentLog([
+            'university_id' => (int) $request->university_id,
+            'notes' => $request->notes,
+            'document_file' => $stored,
+            'document_name' => $original,
+        ], $request->user());
 
-        // Same guards as the photo upload: report an unusable upload folder
-        // clearly instead of letting it surface as an opaque 500.
+        return response()->json(self::present($log), 201);
+    }
+
+    public static function documentDirectory(): string
+    {
+        return public_path('uploads/verification-documents');
+    }
+
+    /**
+     * Save a certificate scan under an unguessable name with an extension
+     * taken from its content (never the client's filename).
+     *
+     * @return array{0:string,1:string} [stored file name, original name]
+     */
+    public static function storeDocument(UploadedFile $file): array
+    {
+        $directory = self::documentDirectory();
+
         if (!is_dir($directory) && !@mkdir($directory, 0775, true) && !is_dir($directory)) {
-            return response()->json([
-                'message' => 'Upload folder could not be created on the server. Create "public/uploads/verification-documents" and make it writable (chmod 775).',
-            ], 500);
+            throw new RuntimeException('Upload folder could not be created on the server. Create "public/uploads/verification-documents" and make it writable (chmod 775).');
         }
 
         if (!is_writable($directory)) {
-            return response()->json([
-                'message' => 'Upload folder is not writable on the server. Run: chmod -R 775 public/uploads',
-            ], 500);
+            throw new RuntimeException('Upload folder is not writable on the server. Run: chmod -R 775 public/uploads');
         }
 
-        // Extension from the file's content (never the client's filename) and
-        // an unguessable name — certificate scans are personal data.
         $name = UploadSafety::storedName($file, 'vreq', 'document');
+        $original = mb_substr((string) $file->getClientOriginalName(), 0, 255);
 
         try {
             $file->move($directory, $name);
         } catch (\Throwable $e) {
             report($e);
-
-            return response()->json([
-                'message' => 'The document could not be saved on the server. Please check the upload folder permissions.',
-            ], 500);
+            throw new RuntimeException('The document could not be saved on the server. Please check the upload folder permissions.');
         }
 
-        $originalName = (string) $file->getClientOriginalName();
+        return [$name, $original];
+    }
+
+    /** @param array{university_id:int,notes:?string,document_file:string,document_name:string} $p */
+    public static function createDocumentLog(array $p, User $actor): VerificationLog
+    {
+        $organisation = RegistrationRequest::where('email', $actor->email)->latest('id')->first();
 
         // The queue's "Candidate Name" column is NOT NULL, and an upload-only
-        // request has no typed name. The document's own filename is the most
-        // meaningful label available — verifiers name scans after the graduate.
-        $label = trim((string) pathinfo($originalName, PATHINFO_FILENAME));
+        // request has no typed name — the scan's filename is the best label.
+        $label = trim((string) pathinfo($p['document_name'], PATHINFO_FILENAME));
         if ($label === '') {
             $label = 'Attached document';
         }
 
-        // Same all-or-nothing rule as verify(): the log and its charge commit
-        // together, so a concurrent spend can never leave a free request.
-        try {
-            $log = DB::transaction(function () use ($request, $actor, $organisation, $label, $name, $originalName, $uploadPrice) {
-                $log = VerificationLog::create([
-                    'university_id' => $request->university_id,
-                    'student_id' => null,
-                    'verifier_name' => $actor->name,
-                    'verifier_email' => $actor->email,
-                    'organization_type' => $organisation?->organization_type ?? '—',
-                    'organization_name' => $organisation?->organization_name ?? $actor->name,
-                    'searched_name' => mb_substr($label, 0, 255),
-                    'searched_father_name' => null,
-                    'searched_degree' => null,
-                    'searched_year' => null,
-                    'result' => 'not_found',
-                    'status' => 'pending',
-                    'sla_due_at' => now()->addDays(5),
-                    'notes' => $request->notes,
-                    'document_url' => '/uploads/verification-documents/' . $name,
-                    'document_name' => mb_substr($originalName, 0, 255),
-                ]);
-
-                $log->update(['request_ref' => 'VR-' . str_pad((string) $log->id, 4, '0', STR_PAD_LEFT)]);
-
-                CreditLedger::charge($actor, $uploadPrice, 'Archive review request (document upload)', $log);
-
-                return $log;
-            });
-        } catch (RuntimeException $e) {
-            // The scan was already written to disk; with the request rolled
-            // back nothing references it, so remove it rather than leak it.
-            @unlink($directory . DIRECTORY_SEPARATOR . $name);
-
-            if ($e->getMessage() === CreditLedger::INSUFFICIENT) {
-                return $this->insufficientCredits($actor->fresh(), $uploadPrice);
-            }
-
-            throw $e;
-        }
-
-        return response()->json([
-            'verified' => false,
+        $log = VerificationLog::create([
+            'university_id' => $p['university_id'],
+            'student_id' => null,
+            'verifier_name' => $actor->name,
+            'verifier_email' => $actor->email,
+            'organization_type' => $organisation?->organization_type ?? '—',
+            'organization_name' => $organisation?->organization_name ?? $actor->name,
+            'searched_name' => mb_substr($label, 0, 255),
+            'searched_father_name' => null,
+            'searched_degree' => null,
+            'searched_year' => null,
             'result' => 'not_found',
             'status' => 'pending',
-            'pending' => true,
-            'student' => null,
-            'log_id' => $log->id,
-            'credits_charged' => CreditLedger::isBillable($actor) ? $uploadPrice : 0,
-            'credit_balance' => CreditLedger::balanceOf($actor->fresh()),
-            'request_ref' => $log->request_ref,
-            'sla_due_at' => $log->sla_due_at,
-            'document_name' => $log->document_name,
-        ], 201);
+            'sla_due_at' => now()->addDays(5),
+            'notes' => $p['notes'] ?? null,
+            'document_url' => '/uploads/verification-documents/' . $p['document_file'],
+            'document_name' => $p['document_name'],
+        ]);
+
+        $log->update(['request_ref' => 'VR-' . str_pad((string) $log->id, 4, '0', STR_PAD_LEFT)]);
+
+        return $log->fresh();
     }
 
     /**
@@ -359,9 +340,8 @@ class VerificationController extends Controller
 
         // Only a PENDING request can be decided, and only once. Without this a
         // registrar could "reject" an instant check the verifier had already
-        // received as VERIFIED — flipping the record and refunding the charge —
-        // and two simultaneous rejects could each issue the refund. The row is
-        // locked so the status check and the decision happen as one step.
+        // received as VERIFIED, flipping the record. The row is locked so the
+        // status check and the decision happen as one step.
         return DB::transaction(function () use ($verificationLog, $validated) {
             $locked = VerificationLog::whereKey($verificationLog->getKey())->lockForUpdate()->first();
 
@@ -487,23 +467,12 @@ class VerificationController extends Controller
                 'sla_due_at' => null,
                 'resolution_notes' => $finalNotes,
             ]);
-
-            // The verifier waited days and received no result, so the charge
-            // goes back. Idempotent — reviewing twice does not refund twice.
-            if (config('acvr.credits.refund_on_reject', true)) {
-                $refunded = CreditLedger::refundForLog(
-                    $verificationLog,
-                    'Refund — registrar could not locate the record (' . ($verificationLog->request_ref ?: '#' . $verificationLog->id) . ')'
-                );
-            }
         }
 
         return response()->json([
             'message' => $validated['action'] === 'approve'
                 ? 'Verification request approved successfully. Record is now verified.'
-                : 'Verification request rejected.'
-                    . (!empty($refunded) ? ' The verifier\'s credits have been refunded.' : ''),
-            'refunded_credits' => !empty($refunded) ? abs($refunded->amount) : 0,
+                : 'Verification request rejected.',
             'log' => $verificationLog->fresh()->load(['university', 'student']),
         ]);
     }

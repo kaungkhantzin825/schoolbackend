@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # ──────────────────────────────────────────────────────────────────────
-#  ACVR regression suite — security boundaries + the credit ledger.
+#  ACVR regression suite — security boundaries + card payments.
 #
 #  Lives in the repo on purpose: an earlier copy was kept in a temporary
 #  folder and was lost, which left the authorization fixes unprotected.
 #
 #  Run against a LOCAL dev database only — it creates and deletes test
-#  accounts and moves credits.
+#  accounts and simulated card payments.
 #
 #    php artisan serve --port=8899      (in another terminal)
 #    bash tests/regression.sh
@@ -40,8 +40,7 @@ H='-H Accept:application/json'
 cleanup() {
   tinker "
     \$ids = App\Models\User::where('email','like','regtest%@example.com')->pluck('id');
-    App\Models\CreditTransaction::whereIn('user_id',\$ids)->delete();
-    App\Models\TopUpRequest::whereIn('user_id',\$ids)->delete();
+    App\Models\VerificationOrder::whereIn('user_id',\$ids)->get()->each(function(\$o){ if(!empty(\$o->payload['document_file'])) @unlink(public_path('uploads/verification-documents/'.basename(\$o->payload['document_file']))); \$o->delete(); });
     App\Models\VerificationLog::where('verifier_email','like','regtest%@example.com')->delete();
     App\Models\RegistrationRequest::where('email','like','regtest%@example.com')->delete();
     App\Models\UserActivityLog::where('user_email','like','regtest%@example.com')->delete();
@@ -84,7 +83,7 @@ check "anonymous verify is blocked" 401 \
   "$(code -X POST "$API/verify" $H -H 'Content-Type: application/json' -d "$VERIFY_BODY")"
 
 echo "=== B. Unauthenticated access to protected endpoints ==="
-for ep in users students degrees universities/stats registrations billing/summary billing/admin/top-ups; do
+for ep in users students degrees universities/stats registrations admin/payments verify/pricing; do
   check "anon cannot GET /$ep" 401 "$(code "$API/$ep" $H)"
 done
 
@@ -111,88 +110,137 @@ check "uni admin cannot create super admin"         403 "$(code -X POST "$API/us
 check "uni admin cannot delete a university"        403 "$(code -X DELETE "$API/universities/1" -H "Authorization: Bearer $ATOK" $H)"
 
 # ══════════════════════════════════════════════════════════════════════
-echo "=== E. Billing — authorization ==="
-check "verifier cannot list all top-ups"      403 "$(code "$API/billing/admin/top-ups" -H "Authorization: Bearer $VTOK" $H)"
-check "verifier cannot grant itself credits"  403 "$(code -X POST "$API/billing/admin/users/$VID/adjust" -H "Authorization: Bearer $VTOK" $H -H 'Content-Type: application/json' -d '{"credits":9999,"reason":"x"}')"
+STOK=$(tok superadmin@system.com password123)
+MID=$(tinker "echo config('acvr.octoverse.merchant_id');")
+P_RECENT=$(tinker "echo config('acvr.pricing.recent_mmk');")
+P_ARCHIVE=$(tinker "echo config('acvr.pricing.archive_mmk');")
+RECENT_YEAR=$(date +%Y)
 
-echo "=== F. Billing — charging ==="
-check "new verifier starts at 0 credits"      0   "$(body "$API/billing/summary" -H "Authorization: Bearer $VTOK" $H | json balance)"
-check "verify with 0 credits is refused"      402 "$(code -X POST "$API/verify" -H "Authorization: Bearer $VTOK" $H -H 'Content-Type: application/json' -d "$VERIFY_BODY")"
-check "refusal leaves no unbilled log"        0   "$(body "$API/verification-logs" -H "Authorization: Bearer $VTOK" $H | json total)"
+mkorder() { # mkorder <kind> <amount> <php payload array> -> invoice
+  local inv="RGT$RANDOM$RANDOM"
+  tinker "App\Models\VerificationOrder::create(['user_id'=>$VID,'invoice_no'=>'$inv','kind'=>'$1','amount_mmk'=>$2,'payload'=>$3,'status'=>'pending']); echo 'ok';" >/dev/null
+  echo "$inv"
+}
+enc() { tinker "echo App\Support\Octoverse::encrypt($1);"; }
+cb()  { code -X POST "$API/billing/octoverse/callback" $H -H 'Content-Type: application/json' -d "{\"respCode\":\"0000\",\"respMsg\":\"Success\",\"data\":\"$1\"}"; }
+okres() { # okres <invoice> <amount> [status] [respCode] [merchant]
+  echo "['merchantID'=>'${5:-$MID}','invoiceNo'=>'$1','reqAmount'=>'$2.00','txnAmount'=>'$2.00','status'=>'${3:-SUCCESS}','respCode'=>'${4:-0000}','respMsg'=>'Success','currencyCode'=>'MMK','paymentCode'=>'VISAMASTER_MMK_GCARD','tranrefNo'=>'T$RANDOM']"
+}
+ostatus() { tinker "echo App\Models\VerificationOrder::where('invoice_no','$1')->value('status');"; }
+olog()    { tinker "echo App\Models\VerificationOrder::where('invoice_no','$1')->value('verification_log_id') ?: 'none';"; }
+nlogs()   { tinker "echo App\Models\VerificationLog::where('verifier_email','regtest1@example.com')->count();"; }
+searchpayload() { echo "['university_id'=>4,'graduate_name'=>'$1','father_name'=>'$2','degree'=>'$3','graduation_year'=>$4,'notes'=>null]"; }
+paidsearch() { # paidsearch <name> <father> <degree> <year> -> log id
+  local price=$P_ARCHIVE; [ "$4" -ge $((RECENT_YEAR-2)) ] && price=$P_RECENT
+  local inv; inv=$(mkorder search $price "$(searchpayload "$1" "$2" "$3" "$4")")
+  cb "$(enc "$(okres "$inv" $price)")" >/dev/null
+  olog "$inv"
+}
+
+echo "=== E. Payments — authorization ==="
+check "verifier cannot list all payments"     403 "$(code "$API/admin/payments" -H "Authorization: Bearer $VTOK" $H)"
+EINV=$(mkorder search $P_RECENT "$(searchpayload 'Auth Grad' 'U A' 'B.E' 2024)")
+EID=$(tinker "echo App\Models\VerificationOrder::where('invoice_no','$EINV')->value('id');")
+check "verifier cannot recheck a payment"     403 "$(code -X POST "$API/admin/payments/$EID/recheck" -H "Authorization: Bearer $VTOK" $H)"
+check "checkout needs sign-in"                401 "$(code -X POST "$API/verify/checkout" $H -H 'Content-Type: application/json' -d "$VERIFY_BODY")"
+
+echo "=== F. Payment is required ==="
+check "verifier pricing says pay by card"     true  "$(body "$API/verify/pricing" -H "Authorization: Bearer $VTOK" $H | json requires_payment)"
+check "staff pricing says no payment"         false "$(body "$API/verify/pricing" -H "Authorization: Bearer $ATOK" $H | json requires_payment)"
+check "unpaid verify is refused"              402 "$(code -X POST "$API/verify" -H "Authorization: Bearer $VTOK" $H -H 'Content-Type: application/json' -d "$VERIFY_BODY")"
+check "refusal leaves no log"                 0   "$(nlogs)"
 STAFF_RES=$(body -X POST "$API/verify" -H "Authorization: Bearer $ATOK" $H -H 'Content-Type: application/json' -d "$VERIFY_BODY")
 STAFF_LOG=$(echo "$STAFF_RES" | json log_id)
-check "staff verifying is never charged"      0   "$(echo "$STAFF_RES" | json credits_charged)"
+check "staff verify needs no payment"         yes "$([ -n "$STAFF_LOG" ] && echo yes || echo no)"
 
-echo "=== G. Billing — top-ups ==="
-STOK=$(tok superadmin@system.com password123)
-check "client-supplied MMK amount is ignored" 50000 \
-  "$(body -X POST "$API/billing/top-ups" -H "Authorization: Bearer $VTOK" $H -H 'Content-Type: application/json' -d '{"credits":50,"amount_mmk":1,"reference":"REG-1"}' | json amount_mmk)"
-check "second pending top-up is refused"      422 "$(code -X POST "$API/billing/top-ups" -H "Authorization: Bearer $VTOK" $H -H 'Content-Type: application/json' -d '{"credits":5}')"
-check "credits not issued before approval"    0   "$(body "$API/billing/summary" -H "Authorization: Bearer $VTOK" $H | json balance)"
+echo "=== G. Checkout ==="
+R=$(body -X POST "$API/verify/checkout" -H "Authorization: Bearer $VTOK" $H -H 'Content-Type: application/json' -d "{\"university_id\":4,\"graduate_name\":\"Mg Mg\",\"father_name\":\"U Tin\",\"degree\":\"B.E\",\"graduation_year\":$RECENT_YEAR,\"amount_mmk\":1}")
+if echo "$R" | grep -q 'not reachable'; then echo "  SKIP  live gateway unreachable";
+else check "checkout returns the card page"   yes "$(echo "$R" | grep -q '"payment_url":"https:' && echo yes || echo no)"; fi
+check "recent year priced from config"        "$P_RECENT" \
+  "$(tinker "echo App\Models\VerificationOrder::where('user_id',$VID)->latest('id')->value('amount_mmk');")"
+check "client-supplied amount is ignored"     yes "$([ "$(echo "$R" | json amount_mmk)" != "1" ] && echo yes || echo no)"
+code -X POST "$API/verify/checkout" -H "Authorization: Bearer $VTOK" $H -H 'Content-Type: application/json' -d '{"university_id":4,"graduate_name":"Old","father_name":"U","degree":"B.E","graduation_year":2001}' >/dev/null
+check "older year priced as archive"          "$P_ARCHIVE" \
+  "$(tinker "echo App\Models\VerificationOrder::where('user_id',$VID)->latest('id')->value('amount_mmk');")"
+check "checkout runs no check before paying"  0 "$(nlogs)"
 
-TUID=$(tinker "echo App\Models\TopUpRequest::where('user_id',$VID)->value('id');")
-check "verifier cannot approve own top-up"   403 "$(code -X PATCH "$API/billing/admin/top-ups/$TUID" -H "Authorization: Bearer $VTOK" $H -H 'Content-Type: application/json' -d '{"status":"approved"}')"
-check "super admin approves the top-up"       200 "$(code -X PATCH "$API/billing/admin/top-ups/$TUID" -H "Authorization: Bearer $STOK" $H -H 'Content-Type: application/json' -d '{"status":"approved"}')"
-check "balance credited exactly once"         50  "$(body "$API/billing/summary" -H "Authorization: Bearer $VTOK" $H | json balance)"
-check "re-approving is refused"               422 "$(code -X PATCH "$API/billing/admin/top-ups/$TUID" -H "Authorization: Bearer $STOK" $H -H 'Content-Type: application/json' -d '{"status":"approved"}')"
-check "balance unchanged after re-approve"    50  "$(body "$API/billing/summary" -H "Authorization: Bearer $VTOK" $H | json balance)"
+echo "=== H. Paid verification ==="
+INV1=$(mkorder search $P_RECENT "$(searchpayload 'Mg Mg' 'U Tin' 'B.E' 2023)")
+check "callback with junk data refused"       400 "$(cb 'bm90LW91cnM=')"
+check "callback with no data refused"         400 "$(code -X POST "$API/billing/octoverse/callback" $H)"
+cb "$(enc "$(okres "$INV1" $P_RECENT SUCCESS 0000 OTHER0000000001)")" >/dev/null
+check "result for another merchant ignored"   pending "$(ostatus "$INV1")"
+cb "$(enc "$(okres "$INV1" $((P_RECENT - 1)))")" >/dev/null
+check "underpaid order is not fulfilled"      none "$(olog "$INV1")"
+check "...and runs no check"                  0 "$(nlogs)"
+D=$(enc "$(okres "$INV1" $P_RECENT)")
+check "valid callback answered 200"           200 "$(cb "$D")"
+check "valid callback marks the order paid"   paid "$(ostatus "$INV1")"
+check "paid order runs exactly one check"     1 "$(nlogs)"
+cb "$D" >/dev/null; cb "$D" >/dev/null
+check "replayed callback runs no second check" 1 "$(nlogs)"
+check "own payment status readable"           200 "$(code "$API/payments/$INV1" -H "Authorization: Bearer $VTOK" $H)"
+check "status carries the result once paid"   yes "$(body "$API/payments/$INV1" -H "Authorization: Bearer $VTOK" $H | grep -q '"log_id":' && echo yes || echo no)"
+check "another user's payment is hidden"      404 "$(code "$API/payments/$INV1" -H "Authorization: Bearer $STOK" $H)"
 
-echo "=== H. Billing — spend and refund ==="
-ILOG=$(body -X POST "$API/verify" -H "Authorization: Bearer $VTOK" $H -H 'Content-Type: application/json' -d "$VERIFY_BODY" | json log_id)
-check "signed-in verify works when funded"    yes "$([ -n "$ILOG" ] && echo yes || echo no)"
-check "instant check costs 1"                 49  "$(body "$API/billing/summary" -H "Authorization: Bearer $VTOK" $H | json balance)"
+INV2=$(mkorder search $P_RECENT "$(searchpayload 'Race Grad' 'U Race' 'B.E' 2024)")
+D=$(enc "$(okres "$INV2" $P_RECENT)")
+for i in 1 2 3 4 5 6 7 8; do cb "$D" >/dev/null & done; wait
+check "8 simultaneous callbacks: one check"   2 "$(nlogs)"
 
-LOG=$(body -X POST "$API/verify" -H "Authorization: Bearer $VTOK" $H -H 'Content-Type: application/json' \
-  -d '{"university_id":4,"graduate_name":"Regression Archive","father_name":"U Old","degree":"B.E","graduation_year":2005}' | json log_id)
-check "archive review costs 5"                44  "$(body "$API/billing/summary" -H "Authorization: Bearer $VTOK" $H | json balance)"
+INV3=$(mkorder search $P_RECENT "$(searchpayload 'Cancel Grad' 'U C' 'B.E' 2024)")
+cb "$(enc "$(okres "$INV3" $P_RECENT FAIL 0027)")" >/dev/null
+check "cancelled payment marked failed"       failed "$(ostatus "$INV3")"
+check "cancelled payment runs no check"       2 "$(nlogs)"
 
-check "registrar rejects the archive request" 200 "$(code -X POST "$API/verification-logs/$LOG/resolve" -H "Authorization: Bearer $ATOK" $H -H 'Content-Type: application/json' -d '{"action":"reject","notes":"Not in archives"}')"
-check "rejection refunds the 5 credits"       49  "$(body "$API/billing/summary" -H "Authorization: Bearer $VTOK" $H | json balance)"
+INV4=$(mkorder search $P_RECENT "$(searchpayload 'Late Grad' 'U L' 'B.E' 2024)")
+tinker "App\Models\VerificationOrder::where('invoice_no','$INV4')->update(['status'=>'failed','gateway_status'=>'EXPIRED_LOCAL']); echo 'ok';" >/dev/null
+cb "$(enc "$(okres "$INV4" $P_RECENT)")" >/dev/null
+check "late payment after local expiry honoured" 3 "$(nlogs)"
 
-check "ledger reconciles with the balance"    "yes" \
-  "$(tinker "\$u=App\Models\User::find($VID); echo App\Models\CreditTransaction::where('user_id',\$u->id)->sum('amount')==\$u->credit_balance?'yes':'no';")"
+ILOG=$(tinker "echo App\Models\VerificationOrder::where('invoice_no','$INV1')->value('verification_log_id');")
+LOG=$(paidsearch 'Regression Archive' 'U Old' 'B.E' 2005)
+check "paid archive search queues a review"   pending "$(tinker "echo App\Models\VerificationLog::find($LOG)->status;")"
 
 # ══════════════════════════════════════════════════════════════════════
 echo "=== I. Legitimate access still works ==="
 check "super admin lists users"         200 "$(code "$API/users" -H "Authorization: Bearer $STOK" $H)"
 check "super admin reads stats"         200 "$(code "$API/universities/stats" -H "Authorization: Bearer $STOK" $H)"
-check "super admin lists top-ups"       200 "$(code "$API/billing/admin/top-ups" -H "Authorization: Bearer $STOK" $H)"
+check "super admin lists payments"      200 "$(code "$API/admin/payments" -H "Authorization: Bearer $STOK" $H)"
 check "uni admin lists own students"    200 "$(code "$API/students" -H "Authorization: Bearer $ATOK" $H)"
 check "uni admin lists own degrees"     200 "$(code "$API/degrees" -H "Authorization: Bearer $ATOK" $H)"
 check "public university search works" 200 "$(code "$API/universities/search?q=Tech" $H)"
 
 # ══════════════════════════════════════════════════════════════════════
-bal()   { body "$API/billing/summary" -H "Authorization: Bearer $VTOK" $H | json balance; }
-vpost() { body -X POST "$API/verify" -H "Authorization: Bearer $VTOK" $H -H 'Content-Type: application/json' -d "$1"; }
-vcode() { code -X POST "$API/verify" -H "Authorization: Bearer $VTOK" $H -H 'Content-Type: application/json' -d "$1"; }
+norders() { tinker "echo App\Models\VerificationOrder::where('user_id',$VID)->count();"; }
+vcode() { code -X POST "$API/verify/checkout" -H "Authorization: Bearer $VTOK" $H -H 'Content-Type: application/json' -d "$1"; }
+spost() { body -X POST "$API/verify" -H "Authorization: Bearer $ATOK" $H -H 'Content-Type: application/json' -d "$1"; }
+scode() { code -X POST "$API/verify" -H "Authorization: Bearer $ATOK" $H -H 'Content-Type: application/json' -d "$1"; }
 resolve() { code -X POST "$API/verification-logs/$1/resolve" -H "Authorization: Bearer $ATOK" $H -H 'Content-Type: application/json' -d "$2"; }
 
 echo "=== J. Input validation ==="
-B=$(bal)
+O=$(norders)
 LONG=$(printf 'A%.0s' $(seq 1 300))
 check "300-char name is a 422, not a 500"     422 "$(vcode "{\"university_id\":4,\"graduate_name\":\"$LONG\",\"father_name\":\"U\",\"degree\":\"B\",\"graduation_year\":2023}")"
 check "year 2300 is a 422, not a 500"         422 "$(vcode '{"university_id":4,"graduate_name":"X","father_name":"U","degree":"B","graduation_year":2300}')"
 check "negative year is a 422, not a 500"     422 "$(vcode '{"university_id":4,"graduate_name":"X","father_name":"U","degree":"B","graduation_year":-5}')"
 check "unknown university is a 422"           422 "$(vcode '{"university_id":999999,"graduate_name":"X","father_name":"U","degree":"B","graduation_year":2023}')"
 check "missing fields are a 422"              422 "$(vcode '{"university_id":4}')"
-check "rejected input costs nothing"          "$B" "$(bal)"
+check "rejected input opens no payment"       "$O" "$(norders)"
 
+JSTART=$(tinker "echo App\Models\VerificationLog::max('id');")
 # `%` and `_` are LIKE wildcards. Unescaped, they matched every graduate of
 # the year and returned a real person's NRC and date of birth.
-check "name '%' does not match everyone"      not_found "$(vpost '{"university_id":4,"graduate_name":"%","father_name":"%","degree":"%","graduation_year":2023}' | json result)"
-check "name '_' does not match everyone"      not_found "$(vpost '{"university_id":4,"graduate_name":"_","father_name":"_","degree":"_","graduation_year":2023}' | json result)"
-check "SQL quote in name is just text"        not_found "$(vpost "{\"university_id\":4,\"graduate_name\":\"' OR '1'='1\",\"father_name\":\"x\",\"degree\":\"x\",\"graduation_year\":2023}" | json result)"
-check "Myanmar-script name is accepted"       200 "$(vcode '{"university_id":4,"graduate_name":"မောင်မောင်","father_name":"ဦးတင်","degree":"B.E","graduation_year":2025}')"
+check "name '%' does not match everyone"      not_found "$(spost '{"university_id":4,"graduate_name":"%","father_name":"%","degree":"%","graduation_year":2023}' | json result)"
+check "name '_' does not match everyone"      not_found "$(spost '{"university_id":4,"graduate_name":"_","father_name":"_","degree":"_","graduation_year":2023}' | json result)"
+check "SQL quote in name is just text"        not_found "$(spost "{\"university_id\":4,\"graduate_name\":\"' OR '1'='1\",\"father_name\":\"x\",\"degree\":\"x\",\"graduation_year\":2023}" | json result)"
+check "Myanmar-script name is accepted"       200 "$(scode '{"university_id":4,"graduate_name":"မောင်မောင်","father_name":"ဦးတင်","degree":"B.E","graduation_year":2025}')"
 check "search with SQL is harmless"           200 "$(code "$API/universities/search?q=%27%20OR%201%3D1%20--" $H)"
-
-for c in 0 -5 1.5 '"abc"' 100001; do
-  check "top-up of $c credits is a 422"       422 "$(code -X POST "$API/billing/top-ups" -H "Authorization: Bearer $VTOK" $H -H 'Content-Type: application/json' -d "{\"credits\":$c}")"
-done
-check "external slip link is a 422"           422 "$(code -X POST "$API/billing/top-ups" -H "Authorization: Bearer $VTOK" $H -H 'Content-Type: application/json' -d '{"credits":5,"slip_url":"https://evil.example/slip.png"}')"
-check "admin adjust of 0 is a 422"            422 "$(code -X POST "$API/billing/admin/users/$VID/adjust" -H "Authorization: Bearer $STOK" $H -H 'Content-Type: application/json' -d '{"credits":0,"reason":"x"}')"
+tinker "App\Models\VerificationLog::where('verifier_email','mary@tech.edu')->where('id','>',(int) '$JSTART')->delete(); echo 'ok';" >/dev/null
 
 # per_page=-1 used to remove the LIMIT entirely (every row, or a 500).
-for ep in users activity-logs registrations billing/admin/top-ups; do
+for ep in users activity-logs registrations admin/payments; do
   check "/$ep?per_page=-1 falls back to 50"   50 "$(body "$API/$ep?per_page=-1" -H "Authorization: Bearer $STOK" $H | json per_page)"
 done
 check "/students?per_page=-1 falls back to 20" 20 "$(body "$API/students?per_page=-1" -H "Authorization: Bearer $ATOK" $H | json per_page)"
@@ -200,19 +248,16 @@ check "/users?per_page=999999 is capped"      200 "$(body "$API/users?per_page=9
 
 # ══════════════════════════════════════════════════════════════════════
 echo "=== K. Registrar decisions ==="
-B=$(bal)
-check "cannot reject an already-verified check" 422 "$(resolve "$ILOG" '{"action":"reject","notes":"flip"}')"
-check "...so its credit is not refunded"        "$B" "$(bal)"
+check "registrar rejects the archive request"   200 "$(resolve "$LOG" '{"action":"reject","notes":"Not in archives"}')"
 check "cannot decide the same request twice"    422 "$(resolve "$LOG" '{"action":"reject"}')"
-check "...so the refund is not paid twice"      "$B" "$(bal)"
+ISTAT=$(tinker "echo App\Models\VerificationLog::find($ILOG)->status;")
+if [ "$ISTAT" != "pending" ]; then
+  check "cannot reject a finished instant check" 422 "$(resolve "$ILOG" '{"action":"reject","notes":"flip"}')"
+fi
 
-ALOG=$(vpost '{"university_id":4,"graduate_name":"Regtest Archive Grad","father_name":"U Regtest","degree":"B.E","graduation_year":2004}' | json log_id)
-B=$(bal)
+ALOG=$(paidsearch 'Regtest Archive Grad' 'U Regtest' 'B.E' 2004)
 check "approve without identity details is refused" 422 "$(resolve "$ALOG" '{"action":"approve"}')"
 check "approve with details creates the record"     200 "$(resolve "$ALOG" '{"action":"approve","nrc_number":"12/REGTEST(N)000001","date_of_birth":"1980-01-01","gender":"Male","archive_ref":"REG-ARC-1"}')"
-check "an approval is not refunded"                 "$B" "$(bal)"
-check "ledger still reconciles"                     yes \
-  "$(tinker "\$u=App\Models\User::find($VID); echo App\Models\CreditTransaction::where('user_id',\$u->id)->sum('amount')==\$u->credit_balance?'yes':'no';")"
 
 # ══════════════════════════════════════════════════════════════════════
 echo "=== L. Uploads ==="
@@ -241,10 +286,13 @@ check "logo SVG with <script> is refused"     422 "$(code -X POST "$API/universi
 check "logo SVG with onload= is refused"      422 "$(code -X POST "$API/universities/upload-logo" -H "Authorization: Bearer $ATOK" $H -F "logo=@$(fpath "$FX/onload.svg");type=image/svg+xml")"
 U=$(upload universities/upload-logo "$ATOK" logo "$FX/clean.svg" image/svg+xml | stored); UPLOADED="$UPLOADED $U"
 check "plain SVG logo is accepted"            svg "${U##*.}"
-check "slip named .php is refused"            422 "$(code -X POST "$API/billing/upload-slip" -H "Authorization: Bearer $VTOK" $H -F "slip=@$(fpath "$FX/slip.php");type=image/png")"
-U=$(upload billing/upload-slip "$VTOK" slip "$FX/slip.pdf" application/pdf | stored); UPLOADED="$UPLOADED $U"
-check "PDF slip is accepted as .pdf"          pdf "${U##*.}"
-check "anonymous slip upload is refused"      401 "$(code -X POST "$API/billing/upload-slip" $H -F "slip=@$(fpath "$FX/slip.pdf");type=application/pdf")"
+check "unpaid certificate upload is refused"  402 "$(code -X POST "$API/verify/upload" -H "Authorization: Bearer $VTOK" $H -F "university_id=4" -F "document=@$(fpath "$FX/slip.pdf");type=application/pdf")"
+check "certificate named .php is refused"     422 "$(code -X POST "$API/verify/upload/checkout" -H "Authorization: Bearer $VTOK" $H -F "university_id=4" -F "document=@$(fpath "$FX/slip.php");type=image/png")"
+check "anonymous certificate checkout refused" 401 "$(code -X POST "$API/verify/upload/checkout" $H -F "university_id=4" -F "document=@$(fpath "$FX/slip.pdf");type=application/pdf")"
+DINV=$(mkorder document $P_ARCHIVE "['university_id'=>4,'notes'=>null,'document_file'=>'vreq_regtest.pdf','document_name'=>'Regtest Scan.pdf']")
+cb "$(enc "$(okres "$DINV" $P_ARCHIVE)")" >/dev/null
+check "paid upload queues a pending review"   pending \
+  "$(tinker "echo App\Models\VerificationLog::find(App\Models\VerificationOrder::where('invoice_no','$DINV')->value('verification_log_id'))?->status;")"
 rm -rf "$FX"
 
 # ══════════════════════════════════════════════════════════════════════
@@ -286,85 +334,6 @@ T=$(issue); settok "$T" "'last_used_at'=>now()->subMinutes(20)"
 me "$T" >/dev/null
 check "each request restarts the idle clock"  yes \
   "$(tinker "echo Laravel\Sanctum\PersonalAccessToken::find(${T%%|*})->last_used_at->gt(now()->subMinute())?'yes':'no';")"
-
-# ══════════════════════════════════════════════════════════════════════
-echo "=== O. Visa / Mastercard payment (Octoverse) ==="
-# Invoices are created directly so the callback checks do not depend on the
-# gateway being reachable; one live call checks /billing/pay itself.
-mkinv() { # mkinv <invoice> <credits> -> top-up id
-  tinker "echo App\Models\TopUpRequest::create(['user_id'=>$VID,'credits'=>$2,'amount_mmk'=>$2*(int)config('acvr.credits.mmk_per_credit'),'method'=>'octoverse','invoice_no'=>'$1','status'=>'pending'])->id;"
-}
-enc() { # enc <php array literal> -> encrypted data
-  tinker "echo App\Support\Octoverse::encrypt($1);"
-}
-cb() { # cb <encrypted data> -> http code
-  code -X POST "$API/billing/octoverse/callback" $H -H 'Content-Type: application/json' -d "{\"respCode\":\"0000\",\"respMsg\":\"Success\",\"data\":\"$1\"}"
-}
-bal()    { tinker "echo App\Models\User::find($VID)->credit_balance;"; }
-status() { tinker "echo App\Models\TopUpRequest::where('invoice_no','$1')->value('status');"; }
-MID=$(tinker "echo config('acvr.octoverse.merchant_id');")
-RATE=$(tinker "echo config('acvr.credits.mmk_per_credit');")
-okres() { # okres <invoice> <amount> [status] [respCode] [merchant]
-  echo "['merchantID'=>'${5:-$MID}','invoiceNo'=>'$1','reqAmount'=>'$2.00','txnAmount'=>'$2.00','status'=>'${3:-SUCCESS}','respCode'=>'${4:-0000}','respMsg'=>'Success','currencyCode'=>'MMK','paymentCode'=>'KBZ_PIN','tranrefNo'=>'T$RANDOM']"
-}
-
-R=$(body -X POST "$API/billing/pay" -H "Authorization: Bearer $VTOK" $H -H 'Content-Type: application/json' -d '{"credits":1}')
-if echo "$R" | grep -q 'not reachable'; then echo "  SKIP  live gateway unreachable";
-else check "start payment returns the gateway page" yes "$(echo "$R" | grep -q '"payment_url":"https:' && echo yes || echo no)"; fi
-check "online amount above the wallet cap refused" 422 \
-  "$(code -X POST "$API/billing/pay" -H "Authorization: Bearer $VTOK" $H -H 'Content-Type: application/json' -d '{"credits":999999}')"
-check "start payment needs sign-in" 401 "$(code -X POST "$API/billing/pay" $H -H 'Content-Type: application/json' -d '{"credits":1}')"
-
-INV1="RGT$RANDOM$RANDOM"; ID1=$(mkinv "$INV1" 7)
-B0=$(bal)
-check "callback with junk data refused"        400 "$(cb 'bm90LW91cnM=')"
-check "callback with no data refused"          400 "$(code -X POST "$API/billing/octoverse/callback" $H)"
-check "junk callback credited nothing"         "$B0" "$(bal)"
-
-D=$(enc "$(okres "$INV1" $((7*RATE)) SUCCESS 0000 OTHER0000000001)")
-cb "$D" >/dev/null
-check "result for another merchant ignored"    pending "$(status "$INV1")"
-
-D=$(enc "$(okres "$INV1" $((7*RATE - 1)))")
-cb "$D" >/dev/null
-check "underpaid amount not credited"          pending "$(status "$INV1")"
-check "underpaid: balance unchanged"           "$B0" "$(bal)"
-
-D=$(enc "$(okres "$INV1" $((7*RATE)))")
-check "valid callback answered 200"            200 "$(cb "$D")"
-check "valid callback approves the invoice"    approved "$(status "$INV1")"
-check "valid callback adds the credits"        $((B0+7)) "$(bal)"
-cb "$D" >/dev/null; cb "$D" >/dev/null
-check "replayed callback does not re-credit"   $((B0+7)) "$(bal)"
-
-INV2="RGT$RANDOM$RANDOM"; mkinv "$INV2" 3 >/dev/null
-D=$(enc "$(okres "$INV2" $((3*RATE)))")
-for i in 1 2 3 4 5 6 7 8; do cb "$D" >/dev/null & done; wait
-check "8 simultaneous callbacks credit once"   $((B0+10)) "$(bal)"
-
-INV3="RGT$RANDOM$RANDOM"; ID3=$(mkinv "$INV3" 4)
-D=$(enc "$(okres "$INV3" $((4*RATE)) FAIL 0027)")
-cb "$D" >/dev/null
-check "cancelled payment marked rejected"      rejected "$(status "$INV3")"
-check "cancelled payment credits nothing"      $((B0+10)) "$(bal)"
-
-INV4="RGT$RANDOM$RANDOM"; mkinv "$INV4" 2 >/dev/null
-tinker "App\Models\TopUpRequest::where('invoice_no','$INV4')->update(['status'=>'rejected','gateway_status'=>'EXPIRED_LOCAL']); echo 'ok';" >/dev/null
-cb "$(enc "$(okres "$INV4" $((2*RATE)))")" >/dev/null
-check "late payment after local expiry credited" $((B0+12)) "$(bal)"
-
-check "own invoice status readable"            200 "$(code "$API/billing/pay/$INV1" -H "Authorization: Bearer $VTOK" $H)"
-check "another user's invoice is hidden"       404 "$(code "$API/billing/pay/$INV1" -H "Authorization: Bearer $STOK" $H)"
-check "admin cannot hand-approve online row"   422 \
-  "$(code -X PATCH "$API/billing/admin/top-ups/$ID3" -H "Authorization: Bearer $STOK" $H -H 'Content-Type: application/json' -d '{"status":"approved"}')"
-check "verifier cannot use admin recheck"      403 "$(code -X POST "$API/billing/admin/top-ups/$ID1/recheck" -H "Authorization: Bearer $VTOK" $H)"
-
-INV5="RGT$RANDOM$RANDOM"; mkinv "$INV5" 1 >/dev/null
-check "open online invoice does not block bank top-up" 201 \
-  "$(code -X POST "$API/billing/top-ups" -H "Authorization: Bearer $VTOK" $H -H 'Content-Type: application/json' -d '{"credits":1}')"
-check "wallet PIN pay endpoint is removed"     405 \
-  "$(code -X POST "$API/billing/pay/$INV5" -H "Authorization: Bearer $VTOK" $H -H 'Content-Type: application/json' -d '{"payment_code":"KBZ_PIN","phone":"09123456789"}')"
-check "summary offers online payment"          true "$(body "$API/billing/summary" -H "Authorization: Bearer $VTOK" $H | json online_payment)"
 
 for u in $UPLOADED; do [ -n "$u" ] && rm -f "public$u"; done
 tinker "App\Models\VerificationLog::where('verifier_email','like','regtest%@example.com')->update(['student_id'=>null]); App\Models\Student::where('nrc_number','like','%REGTEST%')->delete(); echo 'ok';" >/dev/null

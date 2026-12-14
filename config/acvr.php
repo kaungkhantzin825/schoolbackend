@@ -38,30 +38,15 @@ return [
         explode(',', (string) env('ACVR_FRONTEND_URLS', ''))
     ))),
 
-    // ── Prepaid credits ──
+    // ── Verification prices (MMK), paid by Visa / Mastercard per request ──
     //
-    // Prices are in credits and live here, never in the client: a verification
-    // charge is applied server-side from these values only.
-    //
-    // The two checks cost different amounts because they cost ACVR different
-    // amounts: an instant lookup is one indexed query, while an archive review
-    // is a registrar reading paper records for up to five days.
-    'credits' => [
-        'instant_check'  => (int) env('ACVR_PRICE_INSTANT', 1),
-        'archive_review' => (int) env('ACVR_PRICE_ARCHIVE', 5),
-
-        // Shown on the top-up screen and used to price a top-up request.
-        'mmk_per_credit' => (int) env('ACVR_MMK_PER_CREDIT', 1000),
-
-        // Give the credits back when a registrar cannot find the record. The
-        // verifier waited days and received nothing; charging anyway is the
-        // fastest way to lose their trust.
-        'refund_on_reject' => (bool) env('ACVR_REFUND_ON_REJECT', true),
-
-        // Bank details shown to a verifier who wants to top up.
-        'bank_name'           => env('ACVR_BANK_NAME', 'KBZ Bank'),
-        'bank_account_name'   => env('ACVR_BANK_ACCOUNT_NAME', 'ACVR'),
-        'bank_account_number' => env('ACVR_BANK_ACCOUNT_NUMBER', ''),
+    // Decided from what the verifier typed, never from the search result —
+    // otherwise the price itself would reveal whether a record exists.
+    // Recent: graduated this year or the two before (instant answer).
+    // Archive: older years and certificate uploads (may need a registrar).
+    'pricing' => [
+        'recent_mmk'  => (int) env('ACVR_PRICE_RECENT_MMK', 1000),
+        'archive_mmk' => (int) env('ACVR_PRICE_ARCHIVE_MMK', 5000),
     ],
 
     // ── Card payment: Visa / Mastercard through the Octoverse gateway ──
@@ -80,8 +65,6 @@ return [
         // internet; defaults to APP_URL + /api/billing/octoverse/callback.
         'callback_url' => env('OCTOVERSE_CALLBACK_URL'),
         'timeout'     => (int) env('OCTOVERSE_TIMEOUT', 25),
-        // Largest single card payment, in MMK.
-        'max_amount'  => (int) env('OCTOVERSE_MAX_AMOUNT', 5000000),
     ],
 
     // Resolve a country name for logged IPs (one cached lookup per address per

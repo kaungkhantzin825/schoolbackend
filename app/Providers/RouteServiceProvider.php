@@ -74,15 +74,7 @@ class RouteServiceProvider extends ServiceProvider
             return Limit::perHour(5)->by('register-ip:' . $request->ip());
         });
 
-        // Top-up requests are per account. They used to share the
-        // `registrations` bucket (5/hour per IP), so one office's verifiers
-        // could only send five top-ups an hour between them — and each one
-        // also used up a sign-up.
-        RateLimiter::for('topups', function (Request $request) {
-            return Limit::perHour(10)->by('topup-user:' . optional($request->user())->id);
-        });
-
-        // Each online payment opens a gateway invoice.
+        // Each checkout opens a gateway invoice (and may store an upload).
         RateLimiter::for('payments', function (Request $request) {
             return Limit::perHour(40)->by('pay-user:' . optional($request->user())->id);
         });

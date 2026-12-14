@@ -9,7 +9,6 @@ use App\Http\Controllers\Api\VerificationController;
 use App\Http\Controllers\Api\UserController;
 use App\Http\Controllers\Api\DegreeController;
 use App\Http\Controllers\Api\RegistrationController;
-use App\Http\Controllers\Api\BillingController;
 use App\Http\Controllers\Api\PaymentController;
 use Illuminate\Support\Facades\Route;
 
@@ -73,17 +72,11 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::post('/verification-logs/{verificationLog}/recheck', [VerificationController::class, 'recheck']);
 
     Route::get('/universities', [UniversityController::class, 'index']);
-
-    // ── Credits & billing (the signed-in account's own) ──
-    Route::get('/billing/summary', [BillingController::class, 'summary']);
-    Route::get('/billing/transactions', [BillingController::class, 'transactions']);
-    Route::get('/billing/top-ups', [BillingController::class, 'myTopUps']);
-    Route::post('/billing/top-ups', [BillingController::class, 'requestTopUp'])->middleware('throttle:topups');
-    Route::post('/billing/upload-slip', [BillingController::class, 'uploadSlip']);
-
-    // Visa / Mastercard payment through the Octoverse hosted page
-    Route::post('/billing/pay', [PaymentController::class, 'start'])->middleware('throttle:payments');
-    Route::get('/billing/pay/{invoice}', [PaymentController::class, 'status']);
+    // ── Pay-per-verification by Visa / Mastercard (Octoverse hosted page) ──
+    Route::post('/verify/checkout', [PaymentController::class, 'checkoutSearch'])->middleware('throttle:payments');
+    Route::post('/verify/upload/checkout', [PaymentController::class, 'checkoutDocument'])->middleware('throttle:payments');
+    Route::get('/verify/pricing', [PaymentController::class, 'pricing']);
+    Route::get('/payments/{invoice}', [PaymentController::class, 'status']);
 
     // ── Registrar + Super Admin ──
     Route::middleware('role:super_admin,university_admin')->group(function () {
@@ -111,13 +104,11 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::get('/registrations', [RegistrationController::class, 'index']);
         Route::patch('/registrations/{registrationRequest}', [RegistrationController::class, 'update']);
 
-        // Account activity trail — read-only, platform-wide.
-        // Credit top-ups: confirm a bank transfer, or correct a balance.
-        Route::get('/billing/admin/top-ups', [BillingController::class, 'index']);
-        Route::patch('/billing/admin/top-ups/{topUpRequest}', [BillingController::class, 'review']);
-        Route::post('/billing/admin/top-ups/{topUpRequest}/recheck', [BillingController::class, 'recheck']);
-        Route::post('/billing/admin/users/{user}/adjust', [BillingController::class, 'adjust']);
+        // Card payments for verifications.
+        Route::get('/admin/payments', [PaymentController::class, 'adminIndex']);
+        Route::post('/admin/payments/{order}/recheck', [PaymentController::class, 'adminRecheck']);
 
+        // Account activity trail — read-only, platform-wide.
         Route::get('/activity-logs', [ActivityLogController::class, 'index']);
         Route::get('/activity-logs/summary', [ActivityLogController::class, 'summary']);
     });
