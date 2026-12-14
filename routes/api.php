@@ -76,6 +76,9 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::post('/verify/checkout', [PaymentController::class, 'checkoutSearch'])->middleware('throttle:payments');
     Route::post('/verify/upload/checkout', [PaymentController::class, 'checkoutDocument'])->middleware('throttle:payments');
     Route::get('/verify/pricing', [PaymentController::class, 'pricing']);
+    // The caller's own card payments (Verifier Billing tab). Declared before the
+    // wildcard so /payments is not mistaken for an invoice number.
+    Route::get('/payments', [PaymentController::class, 'mine']);
     Route::get('/payments/{invoice}', [PaymentController::class, 'status']);
 
     // ── Registrar + Super Admin ──

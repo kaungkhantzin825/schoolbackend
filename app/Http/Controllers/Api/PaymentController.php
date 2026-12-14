@@ -117,6 +117,51 @@ class PaymentController extends Controller
     }
 
     /**
+     * The caller's own card payments, newest first — the Verifier dashboard's
+     * Billing tab. Scoped to `user_id`, so a verifier can never see another
+     * organisation's invoices or the graduate data inside their payload.
+     */
+    public function mine(Request $request)
+    {
+        $page = VerificationOrder::with(['log:id,request_ref,status,result'])
+            ->where('user_id', $request->user()->id)
+            ->orderByDesc('id')
+            ->paginate($this->perPage($request, 20, 100));
+
+        $page->through(function (VerificationOrder $order) {
+            $payload = $order->payload ?? [];
+
+            // A human label for "what this payment was for", without exposing
+            // the whole payload.
+            $label = $order->kind === 'document'
+                ? ($payload['document_name'] ?? null)
+                : ($payload['graduate_name'] ?? null);
+
+            return [
+                'id' => $order->id,
+                'invoice_no' => $order->invoice_no,
+                'kind' => $order->kind,
+                'amount_mmk' => $order->amount_mmk,
+                'status' => $order->status,
+                'label' => $label,
+                'created_at' => $order->created_at,
+                'paid_at' => $order->paid_at,
+                'message' => $order->status === 'failed'
+                    ? ($order->gateway_message ?: 'Payment was not completed.')
+                    : null,
+                'log' => $order->log ? [
+                    'id' => $order->log->id,
+                    'request_ref' => $order->log->request_ref,
+                    'status' => $order->log->status,
+                    'result' => $order->log->result,
+                ] : null,
+            ];
+        });
+
+        return response()->json($page);
+    }
+
+    /**
      * Server-to-server result from Octoverse. Unauthenticated by design; the
      * payload is trusted only because it decrypts with our Data Key and names
      * our merchant ID and an order we issued for that exact amount.
